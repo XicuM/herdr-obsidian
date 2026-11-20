@@ -460,7 +460,15 @@ export class HerdrTerminalView extends ItemView {
         const lines = Math.max(1, Math.floor(Math.abs(this.wheelAccumulator) / threshold));
         const direction = this.wheelAccumulator < 0 ? 'up' : 'down';
         this.wheelAccumulator = this.wheelAccumulator % threshold;
-        this.stream.scroll(direction, lines);
+        const screen = this.terminal?.element?.querySelector('.xterm-screen');
+        const rect = screen?.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0 && this.terminal) {
+          const column = Math.max(0, Math.min(this.terminal.cols - 1, Math.floor((event.clientX - rect.left) * this.terminal.cols / rect.width)));
+          const row = Math.max(0, Math.min(this.terminal.rows - 1, Math.floor((event.clientY - rect.top) * this.terminal.rows / rect.height)));
+          this.stream.scroll(direction, lines, column, row);
+        } else {
+          this.stream.scroll(direction, lines);
+        }
       }
 
       return false;
@@ -538,12 +546,12 @@ export class HerdrTerminalView extends ItemView {
         }
         if (event.key === 'PageUp') {
           const lines = Math.max(1, Math.floor((this.terminal?.rows || 24) / 2));
-          this.stream.scroll('up', lines);
+          this.stream.scroll('up', lines, Math.floor((this.terminal?.cols || 80) / 2), Math.floor((this.terminal?.rows || 24) / 2));
           return false;
         }
         if (event.key === 'PageDown') {
           const lines = Math.max(1, Math.floor((this.terminal?.rows || 24) / 2));
-          this.stream.scroll('down', lines);
+          this.stream.scroll('down', lines, Math.floor((this.terminal?.cols || 80) / 2), Math.floor((this.terminal?.rows || 24) / 2));
           return false;
         }
       }

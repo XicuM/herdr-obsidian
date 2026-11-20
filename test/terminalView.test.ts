@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TFile, TFolder, notices } from 'obsidian';
 import { HerdrTerminalView } from '../src/terminalView';
+import { Terminal } from '@xterm/xterm';
 
 let plugin: any;
 let view: any; // private methods are exercised directly
@@ -174,7 +175,7 @@ describe('handleCustomKeyEvent', () => {
 
   it('scrolls up on Shift+PageUp', () => {
     view.stream = { isRunning: true, scroll: vi.fn() };
-    view.terminal = { rows: 30 };
+    view.terminal = { cols: 80, rows: 30 };
     const event = {
       type: 'keydown',
       key: 'PageUp',
@@ -187,7 +188,33 @@ describe('handleCustomKeyEvent', () => {
 
     const result = view.handleCustomKeyEvent(event);
     expect(result).toBe(false);
-    expect(view.stream.scroll).toHaveBeenCalledWith('up', 15);
+    expect(view.stream.scroll).toHaveBeenCalledWith('up', 15, 40, 15);
+  });
+});
+
+describe('terminal wheel scrolling', () => {
+  it('sends the zero-based cell under the pointer', () => {
+    const screen = document.createElement('div');
+    screen.className = 'xterm-screen';
+    screen.getBoundingClientRect = () => ({ left: 10, top: 20, width: 800, height: 240 }) as DOMRect;
+    const element = document.createElement('div');
+    element.appendChild(screen);
+    let wheel: (event: WheelEvent) => boolean;
+    const methods = ['loadAddon', 'registerLinkProvider', 'open', 'attachCustomKeyEventHandler'] as const;
+    for (const method of methods) vi.spyOn(Terminal.prototype, method).mockImplementation(() => undefined as any);
+    for (const event of ['onData', 'onBinary', 'onWriteParsed'] as const) {
+      vi.spyOn(Terminal.prototype, event, 'get').mockReturnValue(vi.fn() as any);
+    }
+    vi.spyOn(Terminal.prototype, 'element', 'get').mockReturnValue(element);
+    vi.spyOn(Terminal.prototype, 'attachCustomWheelEventHandler').mockImplementation((handler) => { wheel = handler; });
+    view.terminalContainerEl = document.createElement('div');
+    view.updateDetectedBackground = vi.fn();
+    view.handleResize = vi.fn();
+    view.initTerminal();
+    view.stream = { isRunning: true, scroll: vi.fn() };
+    wheel(new WheelEvent('wheel', { deltaY: -25, clientX: 215, clientY: 75 }));
+    expect(view.stream.scroll).toHaveBeenCalledWith('up', 1, 20, 5);
+    vi.restoreAllMocks();
   });
 });
 
