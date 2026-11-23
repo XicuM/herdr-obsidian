@@ -2,7 +2,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TFile, TFolder, notices } from 'obsidian';
 import { HerdrTerminalView } from '../src/terminalView';
-import { Terminal } from '@xterm/xterm';
 
 let plugin: any;
 let view: any; // private methods are exercised directly
@@ -173,48 +172,27 @@ describe('handleCustomKeyEvent', () => {
     expect(view.stream.sendInput).not.toHaveBeenCalled();
   });
 
-  it('scrolls up on Shift+PageUp', () => {
-    view.stream = { isRunning: true, scroll: vi.fn() };
-    view.terminal = { cols: 80, rows: 30 };
-    const event = {
-      type: 'keydown',
-      key: 'PageUp',
-      shiftKey: true,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      preventDefault: vi.fn()
-    } as unknown as KeyboardEvent;
-
-    const result = view.handleCustomKeyEvent(event);
-    expect(result).toBe(false);
-    expect(view.stream.scroll).toHaveBeenCalledWith('up', 15, 40, 15);
+  it("leaves Shift+PageUp to xterm's own scrollback", () => {
+    view.stream = { isRunning: true, sendInput: vi.fn() };
+    const event = { type: 'keydown', key: 'PageUp', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false, preventDefault: vi.fn() } as unknown as KeyboardEvent;
+    expect(view.handleCustomKeyEvent(event)).toBe(true);
+    expect(view.stream.sendInput).not.toHaveBeenCalled();
   });
 });
 
-describe('terminal wheel scrolling', () => {
-  it('sends the zero-based cell under the pointer', () => {
-    const screen = document.createElement('div');
-    screen.className = 'xterm-screen';
-    screen.getBoundingClientRect = () => ({ left: 10, top: 20, width: 800, height: 240 }) as DOMRect;
-    const element = document.createElement('div');
-    element.appendChild(screen);
-    let wheel: (event: WheelEvent) => boolean;
-    const methods = ['loadAddon', 'registerLinkProvider', 'open', 'attachCustomKeyEventHandler'] as const;
-    for (const method of methods) vi.spyOn(Terminal.prototype, method).mockImplementation(() => undefined as any);
-    for (const event of ['onData', 'onBinary', 'onWriteParsed'] as const) {
-      vi.spyOn(Terminal.prototype, event, 'get').mockReturnValue(vi.fn() as any);
-    }
-    vi.spyOn(Terminal.prototype, 'element', 'get').mockReturnValue(element);
-    vi.spyOn(Terminal.prototype, 'attachCustomWheelEventHandler').mockImplementation((handler) => { wheel = handler; });
-    view.terminalContainerEl = document.createElement('div');
-    view.updateDetectedBackground = vi.fn();
+describe('attachToPane', () => {
+  it("streams the pane with this view's colors as #rrggbb, for herdr-core to answer color queries", () => {
+    const stream = { start: vi.fn(), close: vi.fn() };
+    plugin.createTerminalStream = vi.fn(() => stream);
+    view.terminal = { cols: 100, rows: 30, reset: vi.fn(), write: vi.fn() };
     view.handleResize = vi.fn();
-    view.initTerminal();
-    view.stream = { isRunning: true, scroll: vi.fn() };
-    wheel(new WheelEvent('wheel', { deltaY: -25, clientX: 215, clientY: 75 }));
-    expect(view.stream.scroll).toHaveBeenCalledWith('up', 1, 20, 5);
-    vi.restoreAllMocks();
+    view.baseTheme = { background: 'rgb(30, 30, 30)', foreground: '#ccc' };
+    view.attachToPane('t7');
+    expect(plugin.createTerminalStream).toHaveBeenCalledWith('t7', expect.any(Object), { bg: '#1e1e1e', fg: '#cccccc' });
+    expect(stream.start).toHaveBeenCalledWith(100, 30);
+    view.baseTheme = { background: 'var(--x)', foreground: '#AbCdEf' };
+    view.attachToPane('t8');
+    expect(plugin.createTerminalStream).toHaveBeenLastCalledWith('t8', expect.any(Object), { bg: undefined, fg: '#abcdef' });
   });
 });
 
@@ -233,19 +211,6 @@ describe('paletteIndexToHex', () => {
   });
 });
 
-describe('suspend/resume', () => {
-  it('drops the stream in the background and re-attaches the same pane on return', () => {
-    const stream = { close: vi.fn() };
-    view.stream = stream;
-    view.currentPaneId = 'w1:p1';
-    view.attachToPane = vi.fn();
-    view.suspend();
-    expect(stream.close).toHaveBeenCalled();
-    expect(view.stream).toBeNull();
-    view.resume();
-    expect(view.attachToPane).toHaveBeenCalledWith('w1:p1', true);
-  });
-});
 
 function createMockEl(): any {
   const enhance = (target: any) => {

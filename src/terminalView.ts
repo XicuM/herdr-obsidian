@@ -1,5 +1,5 @@
 import { AGENT_LOGOS } from './agentLogos';
-import { App, ItemView, WorkspaceLeaf, Menu, Notice, TFile, TFolder, TAbstractFile, setIcon, Platform } from 'obsidian';
+import { App, ItemView, WorkspaceLeaf, Menu, Notice, TFile, TFolder, TAbstractFile, setIcon } from 'obsidian';
 import { IBufferLine, ILink, Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Conversation } from './resolver';
@@ -28,6 +28,15 @@ function trackPhysicalModifiers(): void {
   }, true);
 }
 
+/** A CSS color as `#rrggbb`, which herdr-core takes; undefined for anything else. */
+function hexColor(css: string): string | undefined {
+  const c = css.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(c)) return c;
+  if (/^#[0-9a-f]{3}$/.test(c)) return `#${[...c.slice(1)].map((d) => d + d).join('')}`;
+  const m = c.match(/^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/);
+  return m ? `#${m.slice(1, 4).map((n) => Math.min(255, Number(n)).toString(16).padStart(2, '0')).join('')}` : undefined;
+}
+
 /** The local tab asking to install the agent skill; herdr knows nothing of it. */
 const SKILL_OFFER_TAB = 'herdr-obsidian:skill-offer';
 
@@ -36,7 +45,6 @@ export class HerdrTerminalView extends ItemView {
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
   private stream: TerminalStream | null = null;
-  private streamSession = '';
   private streamErrored = false;
   private currentPaneId: string | null = null;
   private currentTabId: string | null = null;
@@ -47,7 +55,6 @@ export class HerdrTerminalView extends ItemView {
   private resizeObserver!: ResizeObserver;
   private statusBarObserved = false;
   private themeObserver!: MutationObserver;
-  private wheelAccumulator = 0;
   private dragCounter = 0;
   private bgUpdateRaf: number | null = null;
   private currentDetectedBg: string | null = null;
@@ -85,39 +92,7 @@ export class HerdrTerminalView extends ItemView {
     this.tabBarEl = container.createDiv({ cls: 'herdr-tab-bar' });
     this.terminalContainerEl = container.createDiv({ cls: 'herdr-terminal-container' });
 
-    if (Platform.isMobile) {
-      const keyBar = container.createDiv({ cls: 'herdr-mobile-keybar' });
-      const addKey = (label: string, seq: string | (() => void)) => {
-        const btn = keyBar.createDiv({ cls: 'herdr-mobile-key', text: label });
-        btn.addEventListener('click', (e) => {
-          e.preventDefault();
-          if (typeof seq === 'function') {
-            seq();
-          } else {
-            this.stream?.sendInput(seq);
-          }
-          this.terminal?.focus();
-        });
-      };
-
-      addKey('Esc', '\x1b');
-      addKey('Tab', '\t');
-      addKey('Ctrl+C', '\x03');
-      addKey('↑', '\x1b[A');
-      addKey('↓', '\x1b[B');
-      addKey('Clear', '\x0c');
-      addKey('Paste', () => {
-        navigator.clipboard.readText().then(
-          (text) => text && this.stream?.sendInput(text),
-          () => {
-            // No clipboard permission: nothing to paste.
-          }
-        );
-      });
-    }
-
-    // Only swallow wheel events when actively streaming remote content.
-    // When the stream is down, let the event propagate so native scroll still works.
+    // The terminal scrolls its own history: keep Obsidian from scrolling the view as well.
     this.terminalContainerEl.addEventListener('wheel', (e) => {
       if (this.stream?.isRunning) {
         e.preventDefault();
@@ -230,15 +205,6 @@ export class HerdrTerminalView extends ItemView {
     this.updateDetectedBackground();
   }
 
-  /** Drops the pane's stream while Obsidian is in the background (mobile); [resume] re-attaches it. */
-  public suspend() {
-    this.detachStream();
-  }
-
-  public resume() {
-    if (this.currentPaneId) this.attachToPane(this.currentPaneId, true);
-  }
-
   public updateDetectedBackground() {
     if (!this.terminal) return;
     const detected = this.detectTerminalBackground();
@@ -325,10 +291,6 @@ export class HerdrTerminalView extends ItemView {
     this.terminal.options.lineHeight = 1.1;
     this.applyTheme();
     this.handleResize();
-    // Re-attach if the session changed, otherwise the stream keeps talking to the old socket.
-    if (this.currentPaneId && this.streamSession !== this.plugin.getSessionName()) {
-      this.attachToPane(this.currentPaneId, true);
-    }
   }
 
   private initTerminal() {
@@ -336,8 +298,7 @@ export class HerdrTerminalView extends ItemView {
     this.baseTheme = theme;
 
     this.terminal = new Terminal({
-      // Each blink repaints the terminal: needless battery drain on a phone.
-      cursorBlink: !Platform.isMobile,
+      cursorBlink: true,
       cursorStyle: 'block',
       fontFamily: "ui-monospace, 'Cascadia Code', Menlo, Consolas, 'DejaVu Sans Mono', monospace",
       fontSize: this.plugin.settings.fontSize || 16,
@@ -443,37 +404,6 @@ export class HerdrTerminalView extends ItemView {
       }
     });
 
-    this.terminal.attachCustomWheelEventHandler((event: WheelEvent) => {
-      if (!this.stream?.isRunning) return true;
-
-      let delta = event.deltaY;
-      if (event.deltaMode === 1) {
-        delta *= 25; // Line mode
-      } else if (event.deltaMode === 2) {
-        delta *= 400; // Page mode
-      }
-
-      this.wheelAccumulator += delta;
-      const threshold = 25;
-
-      if (Math.abs(this.wheelAccumulator) >= threshold) {
-        const lines = Math.max(1, Math.floor(Math.abs(this.wheelAccumulator) / threshold));
-        const direction = this.wheelAccumulator < 0 ? 'up' : 'down';
-        this.wheelAccumulator = this.wheelAccumulator % threshold;
-        const screen = this.terminal?.element?.querySelector('.xterm-screen');
-        const rect = screen?.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0 && this.terminal) {
-          const column = Math.max(0, Math.min(this.terminal.cols - 1, Math.floor((event.clientX - rect.left) * this.terminal.cols / rect.width)));
-          const row = Math.max(0, Math.min(this.terminal.rows - 1, Math.floor((event.clientY - rect.top) * this.terminal.rows / rect.height)));
-          this.stream.scroll(direction, lines, column, row);
-        } else {
-          this.stream.scroll(direction, lines);
-        }
-      }
-
-      return false;
-    });
-
     trackPhysicalModifiers();
 
     this.terminal.attachCustomKeyEventHandler((event: KeyboardEvent) => this.handleCustomKeyEvent(event));
@@ -535,32 +465,16 @@ export class HerdrTerminalView extends ItemView {
 
     // Shift+Enter sends \n (LF) so interactive agents accept multiline prompts
     // without submitting immediately, matching herdr-mobile.
-    // Shift+PageUp/PageDown scroll the remote pane. Shift+Arrow is intentionally
-    // left alone so xterm text selection keeps working.
-    if (event.type === 'keydown' && this.stream?.isRunning) {
-      if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-        if (event.key === 'Enter') {
-          this.stream.sendInput('\n');
-          event.preventDefault();
-          return false;
-        }
-        if (event.key === 'PageUp') {
-          const lines = Math.max(1, Math.floor((this.terminal?.rows || 24) / 2));
-          this.stream.scroll('up', lines, Math.floor((this.terminal?.cols || 80) / 2), Math.floor((this.terminal?.rows || 24) / 2));
-          return false;
-        }
-        if (event.key === 'PageDown') {
-          const lines = Math.max(1, Math.floor((this.terminal?.rows || 24) / 2));
-          this.stream.scroll('down', lines, Math.floor((this.terminal?.cols || 80) / 2), Math.floor((this.terminal?.rows || 24) / 2));
-          return false;
-        }
-      }
+    if (event.type === 'keydown' && this.stream?.isRunning && event.key === 'Enter'
+      && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      this.stream.sendInput('\n');
+      event.preventDefault();
+      return false;
     }
     return true;
   }
 
   private getStatusBarOverlap(): number {
-    if (Platform.isMobile) return 0;
     const statusBar = document.querySelector('.status-bar');
     if (!statusBar) return 0;
     const sbRect = statusBar.getBoundingClientRect();
@@ -900,7 +814,7 @@ export class HerdrTerminalView extends ItemView {
       this.plugin.focusHerdrTab(conv.tab_id);
       return;
     }
-    // Same tab but stream dead/errored (e.g. takeover): force re-attach.
+    // Same tab but stream dead/errored: force re-attach.
     this.currentTabId = conv.tab_id;
     this.currentPaneId = conv.pane_id;
     this.currentDetectedBg = null;
@@ -932,16 +846,12 @@ export class HerdrTerminalView extends ItemView {
       return;
     }
     this.currentPaneId = paneId;
-    this.streamSession = this.plugin.getSessionName();
     this.streamErrored = false;
-    this.wheelAccumulator = 0;
     this.detachStream();
 
     if (!this.terminal) return;
 
     this.terminal.reset();
-    this.terminal.write('\x1b[?1049h\x1b[0m\x1b[H\x1b[2J');
-
     this.handleResize();
     const cols = this.terminal.cols || 80;
     const rows = this.terminal.rows || 24;
@@ -956,13 +866,9 @@ export class HerdrTerminalView extends ItemView {
       },
       onError: (err) => {
         this.streamErrored = true;
-        if (err.includes('taken over')) {
-          this.terminal?.write(`\r\n\x1b[33m[Herdr: Terminal session taken over by another client. Click this tab to re-attach]\x1b[0m\r\n`);
-        } else {
-          this.terminal?.write(`\r\n\x1b[31m[Herdr Error: ${err}]\x1b[0m\r\n`);
-        }
+        this.terminal?.write(`\r\n\x1b[31m[Herdr Error: ${err}]\x1b[0m\r\n`);
       }
-    });
+    }, { bg: hexColor(this.baseTheme.background), fg: hexColor(this.baseTheme.foreground) });
 
     this.stream.start(cols, rows);
   }

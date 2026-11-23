@@ -1,27 +1,18 @@
-import { App, Editor, MarkdownPreviewView, MarkdownView, Menu, TFile, TFolder, Plugin, normalizePath, PluginSettingTab, SettingDefinitionItem, Notice, FileSystemAdapter, WorkspaceLeaf, Platform } from 'obsidian';
-import { HerdrClient, Snapshot } from './herdrClient';
-import { TerminalStream, TerminalStreamCallbacks } from './terminalStream';
-import { VaultSync, SyncLedger, RemoteChange, isSyncablePath } from './vaultSync';
+import { App, Editor, MarkdownPreviewView, MarkdownView, Menu, TFile, TFolder, Plugin, PluginSettingTab, SettingDefinitionItem, Notice, FileSystemAdapter, WorkspaceLeaf } from 'obsidian';
+import { promises as fs } from 'fs';
+import { AGENT_COMMANDS, HerdrClient, Snapshot } from './herdrClient';
+import { Display, TerminalStream, TerminalStreamCallbacks } from './terminalStream';
 import { AgentResolver, Conversation } from './resolver';
 import { HerdrSwitcherModal, HarnessPickerModal, ActionItem } from './switcherModal';
 import { HerdrTerminalView, HERDR_VIEW_TYPE } from './terminalView';
 import { RenameTabModal } from './renameModal';
 import { criticMarkupEditor, renderCriticMarkup, resolveAll, changeAt } from './criticMarkup';
 
-export const HERDR_OBSIDIAN_SESSION = 'herdr-obsidian';
-/** herdr-bridge on this machine, where the desktop app finds it unless told otherwise. */
-const LOCAL_BRIDGE = '127.0.0.1:7788';
-
 export interface HerdrSettings {
   themeMode: 'auto' | 'dark' | 'light';
   fontSize: number;
   sendToAgentMenu: boolean;
   tabOrder?: string[];
-  bridgeHost: string;
-  bridgeToken: string;
-  autoSyncOnOpen: boolean;
-  syncLedger?: SyncLedger;
-  allowAgentOpen: boolean;
   agentSkillOffered: boolean;
 }
 
@@ -30,11 +21,6 @@ const DEFAULT_SETTINGS: HerdrSettings = {
   fontSize: 16,
   sendToAgentMenu: true,
   tabOrder: [],
-  bridgeHost: '',
-  bridgeToken: '',
-  autoSyncOnOpen: true,
-  syncLedger: {},
-  allowAgentOpen: true,
   agentSkillOffered: false
 };
 
@@ -43,10 +29,10 @@ const AGENT_SKILL_DIR = '.agents/skills/herdr-open';
 const CLAUDE_SKILL_LINK = '.claude/skills/herdr-open';
 const AGENT_SKILL = `---
 name: herdr-open
-description: Show a note, heading or line to the user in their Obsidian window, or suggest edits to their notes. Use when pointing at a note instead of pasting it, or when proposing changes to text.
+description: Show a note to the user in their Obsidian window, or suggest edits to their notes. Use when pointing at a note instead of pasting it, or when proposing changes to text.
 ---
 
-Run \`herdr-bridge obsidian open <path>[#heading] [--line N]\`, with the path relative to your working directory.
+Run \`xdg-open "obsidian://open?path=<absolute path, URL-encoded>"\` (on macOS, \`open\` instead of \`xdg-open\`).
 Use it to show what you found or changed. Never use \`mv\` to rename notes: it breaks wikilinks.
 
 To suggest a change to the user's text instead of editing it, write CriticMarkup in the note: \`{++added++}\`, \`{--deleted--}\`, \`{~~old~>new~~}\`, \`{==highlighted==}\`, \`{>>comment<<}\`.
@@ -58,43 +44,16 @@ export default class HerdrPlugin extends Plugin {
   private client!: HerdrClient;
   private resolver!: AgentResolver;
   private unsubscribeEvents: (() => void) | null = null;
-  /** Bumped on each disconnect, so a subscription that resolves afterwards knows it is stale. */
-  private connection = 0;
-  private lastAppearance: 'light' | 'dark' | null = null;
   private refreshRunning: Promise<void> = Promise.resolve();
   private refreshQueued: Promise<void> | null = null;
-  private syncRunning: Promise<void> = Promise.resolve();
-  private syncQueued: { done: Promise<void>; manual: boolean; changes: Map<string, RemoteChange> | null } | null = null;
-  /** Files edited on the phone since the last check, pushed once the edits settle. */
-  private localEdits = new Set<string>();
-  private localEditsTimer = 0;
   /** The conversations last rendered, to skip re-rendering when a snapshot changed nothing shown. */
   private renderedKey = '';
   private convByTab = new Map<string, Conversation>();
   private currentActiveTabId?: string;
   private singletonWorkspaceId?: string;
 
-  public bridgeHost(): string {
-    return this.settings.bridgeHost || LOCAL_BRIDGE;
-  }
-
-  /**
-   * Whether herdr-bridge runs on another machine (e.g. the laptop, seen from a phone). Only then is
-   * there a vault copy to sync with: on this machine, the agents already work in this very folder.
-   */
-  public isRemoteBridge(): boolean {
-    const host = this.bridgeHost();
-    let hostname = host;
-    try {
-      hostname = new URL(host.includes('://') ? host : `http://${host}`).hostname;
-    } catch {
-      // Not a URL: compare the raw value.
-    }
-    return !(hostname === 'localhost' || hostname === '[::1]' || hostname.startsWith('127.'));
-  }
-
-  public createTerminalStream(paneId: string, callbacks: TerminalStreamCallbacks) {
-    return new TerminalStream(this.bridgeHost(), this.settings.bridgeToken, HERDR_OBSIDIAN_SESSION, paneId, callbacks);
+  public createTerminalStream(paneId: string, callbacks: TerminalStreamCallbacks, display?: Display) {
+    return new TerminalStream(this.client, paneId, callbacks, display);
   }
 
   async onload() {
@@ -184,17 +143,6 @@ export default class HerdrPlugin extends Plugin {
       callback: () => void this.refreshState()
     });
 
-    // Vault sync only exists with a bridge on another machine; it shows and hides with the setting.
-    this.addCommand({
-      id: 'sync-vault',
-      name: 'Sync vault with laptop',
-      checkCallback: (checking) => {
-        if (!this.isRemoteBridge()) return false;
-        if (!checking) void this.syncVault(true);
-        return true;
-      }
-    });
-
     this.addCommand({
       id: 'install-agent-skill',
       name: 'Install agent skill (let agents open notes)',
@@ -260,83 +208,24 @@ export default class HerdrPlugin extends Plugin {
     this.addSettingTab(new HerdrSettingTab(this.app, this));
 
     this.connect();
-
-    if (Platform.isMobile) {
-      // In the background a phone streams nothing; it reconnects on return.
-      this.registerDomEvent(document, 'visibilitychange', () => {
-        const view = this.getTerminalView();
-        if (document.hidden) {
-          this.disconnect();
-          view?.suspend();
-        } else {
-          this.connect();
-          view?.resume();
-        }
-      });
-    }
-
-    // Obsidian's light/dark into the machine's OpenCode: the same attributes the terminal palette
-    // watches, sent to the bridge, which sets them in OpenCode's cli.json (which it hot-reloads).
-    const themeObserver = new MutationObserver(() => void this.sendAppearance());
-    themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
-    this.register(() => themeObserver.disconnect());
-
-    // Registered once the vault is loaded: loading it raises a `create` for every file.
-    this.app.workspace.onLayoutReady(() => {
-      this.registerEvent(this.app.vault.on('create', (f) => this.localEdited(f.path)));
-      this.registerEvent(this.app.vault.on('modify', (f) => this.localEdited(f.path)));
-      this.registerEvent(this.app.vault.on('delete', (f) => this.localEdited(f.path)));
-      this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
-        this.localEdited(oldPath);
-        this.localEdited(f.path);
-      }));
-    });
-    this.register(() => window.clearTimeout(this.localEditsTimer));
   }
 
   onunload() {
     this.disconnect();
   }
 
-  /** (Re)connects to Herdr with the current settings: a new client, live updates, a fresh snapshot. */
-  public connect() {
+  /** Connects to herdr-core: a fresh snapshot on every change it reports, so nothing polls. */
+  private connect() {
     this.disconnect();
-    this.client = new HerdrClient({ host: this.bridgeHost(), token: this.settings.bridgeToken, session: HERDR_OBSIDIAN_SESSION });
+    this.client = new HerdrClient();
     this.resolver = new AgentResolver(this.client);
-    // The bridge pushes every new snapshot, so nothing polls.
-    this.subscribeEvents();
-    void this.refreshState();
-    void this.sendAppearance();
-  }
-
-  /** The terminal's effective light/dark: themeMode's choice, or Obsidian's own theme in `auto`. */
-  public effectiveAppearance(): 'light' | 'dark' {
-    const mode = this.settings.themeMode;
-    return mode === 'light' || (mode === 'auto' && document.body.classList.contains('theme-light')) ? 'light' : 'dark';
-  }
-
-  /**
-   * Tells the bridge the appearance, so this machine's OpenCode themes itself to match. The bridge
-   * sets it in OpenCode's cli.json, which OpenCode reloads while it runs. Sent once per change; an
-   * old bridge (404) or a dead connection just retries on the next change or reconnect.
-   */
-  public async sendAppearance(): Promise<void> {
-    if (!this.client.isConfigured()) return;
-    const mode = this.effectiveAppearance();
-    if (mode === this.lastAppearance) return;
-    try {
-      await this.client.setAppearance(mode);
-      this.lastAppearance = mode;
-    } catch {
-      // An old bridge or a dead connection: the next change or reconnect retries.
-    }
+    this.unsubscribeEvents = this.client.subscribe(() => void this.refreshState());
   }
 
   private disconnect() {
-    this.connection++;
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
+    this.client?.close();
   }
 
   public getVaultFolderPath(): string {
@@ -347,21 +236,9 @@ export default class HerdrPlugin extends Plugin {
     return this.app.vault.getName();
   }
 
-  /**
-   * The vault's herdr workspace, created for its folder if missing. Only with the bridge on this
-   * machine: another machine (the laptop, from a phone) can't open this vault's path, so there it
-   * only attaches to an existing workspace.
-   */
-  private async findVaultWorkspace(snapshot: Snapshot): Promise<string | undefined> {
-    const folder = this.getVaultFolderPath();
-    if (!this.isRemoteBridge() && this.app.vault.adapter instanceof FileSystemAdapter) {
-      return this.resolver.ensureWorkspace(folder, snapshot);
-    }
-    return this.resolver.findWorkspaceForFolder(snapshot, folder)?.workspace_id;
-  }
-
-  public getSessionName(): string {
-    return HERDR_OBSIDIAN_SESSION;
+  /** The vault's Herdr space, made for its folder if missing. */
+  private findVaultWorkspace(snapshot: Snapshot): Promise<string> {
+    return this.resolver.ensureWorkspace(this.getVaultFolderPath(), snapshot);
   }
 
   public getConversations(): Conversation[] {
@@ -471,39 +348,22 @@ export default class HerdrPlugin extends Plugin {
     return null;
   }
 
-  /** An agent asked to show a note. Only existing files inside the vault open: nothing is created. */
-  private async openForAgent(path: string, heading?: string, line?: number) {
-    if (!this.settings.allowAgentOpen) return;
-    const clean = normalizePath(path);
-    const file = clean.split('/').includes('..') ? null : this.app.vault.getFileByPath(clean);
-    if (!file) {
-      new Notice(`Herdr: an agent asked to open "${path}", which is not in this vault.`);
-      return;
-    }
-    const target = heading ? `${clean}#${heading}` : clean;
-    await this.app.workspace.openLinkText(target, '', false, line === undefined ? undefined : { eState: { line } });
-  }
-
-  /** Writes the agent skill into the vault. Desktop only: it symlinks, and a phone's vault syncs without dotfolders. */
+  /** Writes the agent skill into the vault, with a symlink for Claude Code. */
   public async installAgentSkill() {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) return;
     await adapter.mkdir(AGENT_SKILL_DIR);
     await adapter.write(`${AGENT_SKILL_DIR}/SKILL.md`, AGENT_SKILL);
-    // Loaded here, not imported: the mobile app has no fs.
-    if (Platform.isDesktop) {
-      const fs = (await import('fs')).promises;
-      const link = `${adapter.getBasePath()}/${CLAUDE_SKILL_LINK}`;
-      await fs.mkdir(link.replace(/\/[^/]+$/, ''), { recursive: true });
-      await fs.rm(link, { recursive: true, force: true });
-      await fs.symlink(`../../${AGENT_SKILL_DIR}`, link, 'dir');
-    }
+    const link = `${adapter.getBasePath()}/${CLAUDE_SKILL_LINK}`;
+    await fs.mkdir(link.replace(/\/[^/]+$/, ''), { recursive: true });
+    await fs.rm(link, { recursive: true, force: true });
+    await fs.symlink(`../../${AGENT_SKILL_DIR}`, link, 'dir');
     new Notice('Herdr: agent skill installed. Agents can now open notes here.');
   }
 
   /** Once per vault, the terminal view asks in a tab of its own before writing into the vault. */
   public wantsSkillOffer(): boolean {
-    return !this.settings.agentSkillOffered && this.settings.allowAgentOpen && !this.isRemoteBridge();
+    return !this.settings.agentSkillOffered;
   }
 
   public async answerSkillOffer(install: boolean) {
@@ -511,32 +371,6 @@ export default class HerdrPlugin extends Plugin {
     await this.saveSettings();
     if (install) await this.installAgentSkill();
     this.getTerminalView()?.renderTabs();
-  }
-
-  private subscribeEvents() {
-    const connection = this.connection;
-    this.client
-      .subscribeEvents((evt) => {
-        // The bridge pushes each new snapshot, wrapped in herdr's reply, or why there is none.
-        if (evt.type === 'snapshot') void this.applySnapshot(evt.data.snapshot || evt.data);
-        else if (evt.type === 'error') this.updateStatusBar([], false);
-        else if (evt.type === 'open' && (!evt.vault || evt.vault === this.app.vault.getName())) void this.openForAgent(evt.path, evt.heading, evt.line);
-        // Live vault sync: the whole vault on each (re)connect, to catch up on what the bridge pushed
-        // while there was no connection, then each change it pushes. Only once the vault is loaded:
-        // before, every file would look deleted on the phone.
-        else if (evt.type === 'connected' && this.settings.autoSyncOnOpen) {
-          this.app.workspace.onLayoutReady(() => void this.syncVault(false));
-        } else if (evt.type === 'vault_changed' && evt.vault === this.app.vault.getName() && this.settings.autoSyncOnOpen) {
-          this.app.workspace.onLayoutReady(() => void this.syncVault(false, evt.files));
-        }
-      })
-      .then((unsub) => {
-        if (connection !== this.connection) unsub();
-        else this.unsubscribeEvents = unsub;
-      })
-      .catch(() => {
-        // The client retries on its own; nothing to report here.
-      });
   }
 
   /**
@@ -554,15 +388,11 @@ export default class HerdrPlugin extends Plugin {
   }
 
   private async fetchSnapshot() {
-    if (!this.client.isConfigured()) {
-      this.updateStatusBar([], false);
-      return;
-    }
     let snapshot: Snapshot;
     try {
       snapshot = await this.client.snapshot();
     } catch {
-      this.updateStatusBar([], false);
+      // herdr-core is unreachable: its next event, after reconnecting, refreshes.
       return;
     }
     await this.applySnapshot(snapshot);
@@ -577,21 +407,14 @@ export default class HerdrPlugin extends Plugin {
 
     const convs = this.resolver.buildConversations(snapshot, this.getVaultFolderPath());
     this.convByTab = new Map(convs.map((c) => [c.tab_id, c]));
-    // Keep Next/Prev in sync when the user acts in an external Herdr TUI.
-    if (snapshot.focused_tab_id && this.convByTab.has(snapshot.focused_tab_id)) {
-      this.currentActiveTabId = snapshot.focused_tab_id;
-    }
 
     // Re-rendering unchanged tabs would cost battery, and break a drag or double-click in progress.
     const key = JSON.stringify(convs);
     if (key !== this.renderedKey) {
       this.renderedKey = key;
-      this.updateStatusBar(convs, true);
       this.getTerminalView()?.renderTabs();
     }
   }
-
-  private updateStatusBar(_convs: Conversation[], _available: boolean) {}
 
   private pickConversation(mode: 'switch' | 'close') {
     const convs = [...this.convByTab.values()];
@@ -643,9 +466,9 @@ export default class HerdrPlugin extends Plugin {
   public async closeConversationTab(conv: Conversation) {
     try {
       const snap = await this.client.snapshot();
-      const wsTabs = (snap.tabs || []).filter((t) => t.workspace_id === conv.workspace_id);
-      if (wsTabs.length <= 1) {
-        await this.client.createTab(conv.workspace_id, 'shell', false);
+      // The vault's space outlives its last tab.
+      if (snap.tabs.filter((t) => t.workspace_id === conv.workspace_id).length <= 1) {
+        await this.client.createTab(conv.workspace_id, 'shell', this.getVaultFolderPath());
       }
       await this.client.closeTab(conv.tab_id);
       void this.refreshState();
@@ -658,39 +481,15 @@ export default class HerdrPlugin extends Plugin {
     new HarnessPickerModal(this.app, (kind) => void this.startAgentConversation(kind)).open();
   }
 
-  /** Shared: ensure vault workspace exists and create a tab of the given kind. Returns tab/pane ids. */
-  private async createVaultTab(kind: string): Promise<{ tabId: string; paneId: string; workspaceId: string } | null> {
-    if (!this.client.isConfigured()) {
-      new Notice('Set the herdr-bridge token in the plugin settings.');
-      return null;
-    }
+  /** A tab in the vault's space running [argv] (the shell when absent), shown in the view. */
+  private async createVaultTab(name: string, argv?: string[]) {
     const workspaceId = await this.findVaultWorkspace(await this.client.snapshot());
-    if (!workspaceId) {
-      new Notice('No herdr workspace for this vault yet: open the vault in Obsidian on the machine running herdr-bridge first.');
-      return null;
-    }
     this.singletonWorkspaceId = workspaceId;
-    const mode = this.settings.themeMode;
-    const isLight = mode === 'light'
-      || (mode === 'auto' && typeof document !== 'undefined' && document.body.classList.contains('theme-light'));
-    // Tell TUIs (claude, vim, ...) the terminal background synchronously via
-    // COLORFGBG. OSC 11 auto-detection through the multiplexed stream is async
-    // and racy (agents can render the first frames with the wrong palette),
-    // while COLORFGBG is read before first render. "15;0" = light-on-dark,
-    // "0;15" = dark-on-light. Set it on the tab's environment so the shell and
-    // every agent it launches inherit it without typing anything into the pane.
-    const tabRes = await this.client.createTab(workspaceId, kind, false, {
-      COLORFGBG: isLight ? '0;15' : '15;0'
-    });
-    const paneId = tabRes?.root_pane?.pane_id;
-    const tabId = tabRes?.tab?.tab_id;
-    if (!paneId || !tabId) {
-      new Notice('Could not create conversation pane.');
-      return null;
-    }
-    this.currentActiveTabId = tabId;
-    return { tabId, paneId, workspaceId };
+    const { tab_id } = await this.client.createTab(workspaceId, name, this.getVaultFolderPath(), argv);
+    this.currentActiveTabId = tab_id;
+    await this.revealTab(tab_id);
   }
+
 
   private async revealTab(tabId: string) {
     await this.refreshState();
@@ -704,13 +503,7 @@ export default class HerdrPlugin extends Plugin {
 
   private async startAgentConversation(kind: string) {
     try {
-      const created = await this.createVaultTab(kind);
-      if (!created) return;
-
-      const name = `${kind.replace(/[^a-z0-9_]/g, '_')}_${Date.now().toString(36)}`;
-      await this.client.agentStart(name, kind, created.paneId, [], 45000);
-
-      await this.revealTab(created.tabId);
+      await this.createVaultTab(kind, [AGENT_COMMANDS[kind] ?? kind]);
     } catch (e) {
       new Notice(`Error starting agent: ${(e as Error).message}`);
     }
@@ -718,93 +511,15 @@ export default class HerdrPlugin extends Plugin {
 
   public async newShellTab() {
     try {
-      const created = await this.createVaultTab('shell');
-      if (!created) return;
-      await this.revealTab(created.tabId);
+      await this.createVaultTab('shell');
     } catch (e) {
       new Notice(`Failed to create shell tab: ${(e as Error).message}`);
-    }
-  }
-
-  /**
-   * Syncs the whole vault, or with `changes` (what the bridge pushed) just those files. One sync at a
-   * time, since two would race over the same files and ledger; calls made meanwhile share a single
-   * follow-up, so none misses a change, and a whole-vault one covers every pushed file.
-   */
-  public syncVault(manual = false, changes?: RemoteChange[]): Promise<void> {
-    let queued = this.syncQueued;
-    if (!queued) {
-      const next = { manual: false, changes: changes ? new Map<string, RemoteChange>() : null } as NonNullable<typeof this.syncQueued>;
-      next.done = this.syncRunning.then(() => {
-        this.syncQueued = null;
-        return (this.syncRunning = this.runSync(next.manual, next.changes ? [...next.changes.values()] : undefined));
-      });
-      queued = this.syncQueued = next;
-    }
-    queued.manual ||= manual;
-    if (!changes) queued.changes = null;
-    else for (const c of changes) queued.changes?.set(c.path, c);
-    return queued.done;
-  }
-
-  /**
-   * Pushes phone edits a few seconds after the last one: Obsidian saves a note every couple of
-   * seconds while typing. A whole-vault sync, so a laptop edit to the same file is still caught.
-   */
-  private localEdited(path: string) {
-    if (!isSyncablePath(path) || !this.isRemoteBridge() || !this.settings.autoSyncOnOpen) return;
-    this.localEdits.add(path);
-    window.clearTimeout(this.localEditsTimer);
-    this.localEditsTimer = window.setTimeout(() => {
-      const ledger = this.settings.syncLedger || {};
-      // A sync's own writes match its ledger: only a real edit needs a sync.
-      const edited = [...this.localEdits].some((p) => {
-        const file = this.app.vault.getFileByPath(p);
-        return file ? file.stat.mtime !== ledger[p]?.localMtime : p in ledger;
-      });
-      this.localEdits.clear();
-      if (edited) void this.syncVault(false);
-    }, 3000);
-  }
-
-  private async runSync(manual: boolean, changes?: RemoteChange[]): Promise<void> {
-    if (!this.isRemoteBridge()) return;
-    if (!this.settings.bridgeToken) {
-      if (manual) new Notice('Set the herdr-bridge token in the plugin settings to sync.');
-      return;
-    }
-
-    if (manual) {
-      new Notice('Syncing vault with laptop...');
-    }
-
-    try {
-      const syncer = new VaultSync(this.app, this.bridgeHost(), this.settings.bridgeToken, HERDR_OBSIDIAN_SESSION);
-      const { result, updatedLedger } = await syncer.sync(this.settings.syncLedger || {}, changes);
-      this.settings.syncLedger = updatedLedger;
-      await this.saveSettings();
-
-      if (result.errors.length > 0) {
-        new Notice(`Sync completed with errors: ${result.errors[0]}`);
-      } else if (manual) {
-        // Automatic syncs run on every edit, so they say nothing (a conflict has its own notice).
-        new Notice(
-          `Vault synced: ${result.pulled} pulled, ${result.pushed} pushed${
-            result.conflicts ? `, ${result.conflicts} conflicts` : ''
-          }`
-        );
-      }
-    } catch (e) {
-      if (manual) {
-        new Notice(`Sync failed: ${(e as Error).message}`);
-      }
     }
   }
 
   public async focusVaultWorkspace() {
     try {
       const workspaceId = this.singletonWorkspaceId || await this.findVaultWorkspace(await this.client.snapshot());
-      if (!workspaceId) throw new Error('no herdr workspace for this vault yet');
       await this.client.focusWorkspace(workspaceId);
     } catch (e) {
       new Notice(`Failed to focus workspace: ${(e as Error).message}`);
@@ -812,14 +527,13 @@ export default class HerdrPlugin extends Plugin {
   }
 
   public async diagnoseConnection() {
-    const where = this.isRemoteBridge() ? 'another machine' : 'this machine';
     const folder = this.getVaultFolderPath();
-    let detail = `herdr-bridge: ${this.client.getHost()} (${where})\nToken set: ${this.client.isConfigured() ? 'yes' : 'no'}\nVault folder: ${folder}`;
+    let detail = `Vault folder: ${folder}`;
     try {
       const snapshot = await this.client.snapshot();
       const ws = this.resolver.findWorkspaceForFolder(snapshot, folder);
       const convs = this.resolver.buildConversations(snapshot, folder);
-      detail += `\nWorkspaces: ${(snapshot.workspaces || []).length}`;
+      detail += `\nherdr-core: connected\nWorkspaces: ${snapshot.workspaces.length}`;
       detail += `\nMatched workspace: ${ws ? `${ws.label} (${ws.workspace_id})` : '(none)'}`;
       detail += `\nTabs in vault: ${convs.length}`;
       for (const c of convs.slice(0, 10)) {
@@ -827,7 +541,7 @@ export default class HerdrPlugin extends Plugin {
       }
       if (convs.length > 10) detail += `\n... and ${convs.length - 10} more`;
     } catch (e) {
-      detail += `\nSnapshot failed: ${(e as Error).message}`;
+      detail += `\nherdr-core unreachable: ${(e as Error).message}`;
     }
     new Notice(detail, 12000);
   }
@@ -856,15 +570,8 @@ export default class HerdrPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = { ...DEFAULT_SETTINGS, ...((await this.loadData()) as Partial<HerdrSettings> | null) };
-    // The old secret control saved a SecretStorage ID where the bridge expects the token itself.
-    const secret = this.settings.bridgeToken && this.app.secretStorage?.getSecret(this.settings.bridgeToken);
-    if (secret) {
-      this.settings.bridgeToken = secret;
-      await this.saveSettings();
-    }
   }
 
-  /** Only persists: the settings tab reconnects once, when it closes, instead of on every keystroke. */
   async saveSettings() {
     await this.saveData(this.settings);
   }
@@ -878,17 +585,6 @@ export class HerdrSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  /** The bridge host and token when the tab opened, to tell whether closing it must move the terminal. */
-  private shownBridge: string | null = null;
-
-  override getControlValue(key: string): unknown {
-    if (this.shownBridge === null) {
-      const { bridgeHost, bridgeToken } = this.plugin.settings;
-      this.shownBridge = `${bridgeHost}\n${bridgeToken}`;
-    }
-    return (this.plugin.settings as unknown as Record<string, unknown>)[key];
-  }
-
   override async setControlValue(key: string, value: unknown): Promise<void> {
     const val = typeof value === 'string' ? value.trim() : value;
     (this.plugin.settings as unknown as Record<string, unknown>)[key] = val;
@@ -896,18 +592,6 @@ export class HerdrSettingTab extends PluginSettingTab {
     if (key === 'themeMode' || key === 'fontSize') {
       this.plugin.getTerminalView()?.updateSettings();
     }
-    if (key === 'themeMode') {
-      void this.plugin.sendAppearance();
-    }
-  }
-
-  hide(): void {
-    this.plugin.connect();
-    const { bridgeHost, bridgeToken } = this.plugin.settings;
-    if (this.shownBridge !== null && `${bridgeHost}\n${bridgeToken}` !== this.shownBridge) {
-      this.plugin.getTerminalView()?.resume();
-    }
-    this.shownBridge = null;
   }
 
   override getSettingDefinitions(): SettingDefinitionItem[] {
@@ -943,95 +627,6 @@ export class HerdrSettingTab extends PluginSettingTab {
           key: 'sendToAgentMenu',
           type: 'toggle',
         },
-      },
-      {
-        name: 'Let agents open notes',
-        desc: 'Agents can ask Obsidian to show a note, heading or line from this vault with herdr-bridge open.',
-        control: {
-          key: 'allowAgentOpen',
-          type: 'toggle',
-        },
-      },
-      {
-        type: 'group',
-        heading: 'Connection',
-        items: [
-          {
-            name: 'Bridge host',
-            desc: `host:port of herdr-bridge. Empty: this machine (${LOCAL_BRIDGE}). From a phone: the laptop's address, e.g. its Tailscale IP 100.85.12.34:7788.`,
-            control: {
-              key: 'bridgeHost',
-              type: 'text',
-              placeholder: LOCAL_BRIDGE,
-            },
-          },
-          {
-            name: 'Bridge token',
-            desc: 'Run herdr-bridge --print-token on the machine running herdr-bridge. Enter that token here.',
-            render: (setting) => {
-              const value = this.getControlValue('bridgeToken') as string;
-              let hidden = !!value;
-              let previous = value.replace(/[\s-]/g, '').toUpperCase().match(/.{1,4}/g)?.join('-') ?? '';
-              let input: HTMLInputElement;
-              setting.addText((text) => {
-                input = text.inputEl;
-                input.type = hidden ? 'password' : 'text';
-                input.autocomplete = 'off';
-                input.spellcheck = false;
-                input.setAttribute('autocapitalize', 'characters');
-                input.setAttribute('autocorrect', 'off');
-                input.setAttribute('aria-label', 'Bridge token');
-                text.setPlaceholder('Token').setValue(previous).onChange((value) => {
-                  let raw = value.replace(/[\s-]/g, '').toUpperCase();
-                  let at = value.slice(0, input.selectionStart ?? value.length).replace(/[\s-]/g, '').length;
-                  // Backspace over a separator deletes the preceding character, as in herdr-mobile.
-                  if (value.length < previous.length && raw === previous.replace(/-/g, '') && at > 0) {
-                    raw = raw.slice(0, at - 1) + raw.slice(at);
-                    at--;
-                  }
-                  input.value = previous = raw.match(/.{1,4}/g)?.join('-') ?? '';
-                  const cursor = at + (at > 0 ? Math.floor((at - 1) / 4) : 0);
-                  input.setSelectionRange(cursor, cursor);
-                  void this.setControlValue('bridgeToken', raw);
-                });
-              });
-              setting.addExtraButton((button) => {
-                button.setIcon(hidden ? 'eye' : 'eye-off').setTooltip(hidden ? 'Show token' : 'Hide token').onClick(() => {
-                  hidden = !hidden;
-                  input.type = hidden ? 'password' : 'text';
-                  button.setIcon(hidden ? 'eye' : 'eye-off').setTooltip(hidden ? 'Show token' : 'Hide token');
-                });
-              });
-            },
-          },
-        ],
-      },
-      {
-        type: 'group',
-        heading: 'Vault sync',
-        visible: () => this.plugin.isRemoteBridge(),
-        items: [
-          {
-            name: 'Sync automatically',
-            desc: "Sync with the laptop's vault of the same name when Obsidian opens or comes back to the foreground.",
-            control: {
-              key: 'autoSyncOnOpen',
-              type: 'toggle',
-            },
-          },
-          {
-            name: 'Sync now',
-            desc: "Pull the laptop's changes to this vault and push this vault's changes to the laptop.",
-            render: (setting) => {
-              setting.addButton((btn) =>
-                btn
-                  .setButtonText('Sync')
-                  .setCta()
-                  .onClick(() => void this.plugin.syncVault(true))
-              );
-            },
-          },
-        ],
       },
     ];
   }

@@ -1,136 +1,190 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { requestUrl } from 'obsidian';
-import { HerdrClient } from '../src/herdrClient';
-import { FakeWebSocket } from './fakeWebSocket';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { EventEmitter } from 'events';
+import { buildSnapshot, statusOf, HerdrClient, CLOSE, CREDIT, DATA } from '../src/herdrClient';
 
-const req = () => vi.mocked(requestUrl).mock.calls.at(-1)![0] as any;
+/** A stand-in for `herdr-core connect`: records what the client writes, and replies on request. */
+class FakeCore extends EventEmitter {
+  stdout = new EventEmitter();
+  stderr = new EventEmitter();
+  written: Uint8Array[] = [];
+  killed = false;
+  stdin = { write: (b: Uint8Array | string) => this.written.push(typeof b === 'string' ? new TextEncoder().encode(b) : b) };
+  kill() {
+    this.killed = true;
+    this.emit('exit');
+  }
+  out(bytes: Uint8Array | string) {
+    this.stdout.emit('data', typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
+  }
+  /** The frames written after hello, decoded. */
+  frames() {
+    return this.written.slice(1).map((f) => {
+      const v = new DataView(f.buffer, f.byteOffset);
+      return { channel: v.getUint32(0, true), kind: f[4], payload: f.subarray(9) };
+    });
+  }
+  calls() {
+    return this.frames().filter((f) => f.channel === 0).map((f) => JSON.parse(new TextDecoder().decode(f.payload)) as { id: number; method: string; params: Record<string, unknown> });
+  }
+}
+
+let cores: FakeCore[] = [];
+vi.mock('child_process', () => {
+  const spawn = () => {
+    const c = new FakeCore();
+    cores.push(c);
+    return c;
+  };
+  return { spawn, default: { spawn } };
+});
+
+function frame(channel: number, kind: number, payload: Uint8Array | string): Uint8Array {
+  const p = typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
+  const f = new Uint8Array(9 + p.length);
+  const v = new DataView(f.buffer);
+  v.setUint32(0, channel, true);
+  v.setUint8(4, kind);
+  v.setUint32(5, p.length, true);
+  f.set(p, 9);
+  return f;
+}
+const reply = (id: number, result: unknown) => frame(0, DATA, JSON.stringify({ jsonrpc: '2.0', id, result }));
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+/** A client past hello, with its fake core. */
+async function connected() {
+  const client = new HerdrClient();
+  const before = cores.length;
+  const pending = client.call('server.status');
+  await vi.waitFor(() => expect(cores.length).toBe(before + 1));
+  const core = cores.at(-1)!;
+  core.out('{"jsonrpc":"2.0","id":0,"result":{"framed":true}}\n');
+  await tick();
+  core.out(reply(1, { ok: true }));
+  await pending;
+  return { client, core };
+}
 
 beforeEach(() => {
-  vi.mocked(requestUrl).mockReset();
-  FakeWebSocket.instances = [];
-  vi.stubGlobal('WebSocket', FakeWebSocket);
+  cores = [];
 });
-afterEach(() => {
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
+
+describe('statusOf', () => {
+  it("is herdr-core's state, with error as blocked and an unseen finished turn as done", () => {
+    expect(statusOf({ address: 't1' })).toBe('unknown');
+    expect(statusOf({ address: 't1', status: { state: 'working' } })).toBe('working');
+    expect(statusOf({ address: 't1', status: { state: 'error' } })).toBe('blocked');
+    expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '2' } })).toBe('done');
+    expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '3' } })).toBe('idle');
+  });
+});
+
+describe('buildSnapshot', () => {
+  it("maps Herdr's spaces and tabs, and the terminals in each tab's layout", () => {
+    const layout = {
+      spaces: [{
+        id: 's1', name: '', folder: '/home/u/vault',
+        tabs: [
+          { id: 'tb1', name: 'notes', root: { children: [{ content: { terminal: 't1' } }, { children: [{ content: { terminal: 't2' } }] }] } },
+          { id: 'tb2', root: { content: {} } }
+        ]
+      }]
+    };
+    const snap = buildSnapshot(layout, [
+      { address: 't1', cwd: '/home/u/vault', foreground: { cwd: '/home/u/vault/sub', name: 'claude' }, status: { app: 'claude', state: 'working' } },
+      { address: 't2', cwd: '/home/u/vault', status: { app: 'pi-coding-agent', state: 'idle' } }
+    ]);
+    expect(snap.workspaces).toEqual([{ workspace_id: 's1', label: 'vault', folder: '/home/u/vault' }]);
+    expect(snap.tabs).toEqual([{ tab_id: 'tb1', workspace_id: 's1', label: 'notes' }, { tab_id: 'tb2', workspace_id: 's1', label: '' }]);
+    expect(snap.panes).toEqual([
+      { pane_id: 't1', tab_id: 'tb1', workspace_id: 's1', cwd: '/home/u/vault/sub', agent: 'claude', agent_status: 'working' },
+      { pane_id: 't2', tab_id: 'tb1', workspace_id: 's1', cwd: '/home/u/vault', agent: 'pi', agent_status: 'idle' }
+    ]);
+  });
+
+  it('tolerates no layout (Herdr never opened)', () => {
+    expect(buildSnapshot(null, [])).toEqual({ workspaces: [], tabs: [], panes: [] });
+  });
 });
 
 describe('HerdrClient', () => {
-  it('derives http and ws bases from a bare host', () => {
-    const c = new HerdrClient({ host: ' laptop:7788/ ', token: ' t ' });
-    expect(c.getHost()).toBe('http://laptop:7788');
-    expect(c.session).toBe('herdr-obsidian');
-    expect(c.isConfigured()).toBe(true);
+  it('says hello in plain JSON, then calls in frames on channel 0', async () => {
+    const { core } = await connected();
+    expect(JSON.parse(new TextDecoder().decode(core.written[0]))).toMatchObject({ method: 'hello', params: { framed: true } });
+    expect(core.calls()[0]).toMatchObject({ id: 1, method: 'server.status' });
   });
 
-  it('is not configured without a token', () => {
-    expect(new HerdrClient({ host: '127.0.0.1:7788', token: '' }).isConfigured()).toBe(false);
+  it('reassembles frames split across reads, and rejects calls with the error message', async () => {
+    const { client, core } = await connected();
+    const a = client.call('terminal.get', { terminal: 't1' });
+    const b = client.call('terminal.get', { terminal: 'nope' });
+    await tick();
+    const both = new Uint8Array([...reply(2, { address: 't1' }), ...frame(0, DATA, JSON.stringify({ jsonrpc: '2.0', id: 3, error: { message: 'not_found' } }))]);
+    core.out(both.subarray(0, 5));
+    core.out(both.subarray(5));
+    expect(await a).toEqual({ address: 't1' });
+    await expect(b).rejects.toThrow('not_found');
   });
 
-  it('sends RPCs as JSON POSTs to the session endpoint', async () => {
-    const c = new HerdrClient({ host: 'https://laptop', token: 't', session: 's 1' });
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: { workspace: { workspace_id: 'w1' } } } as any);
-    expect(await c.createWorkspace('/v', 'v', true)).toEqual({ workspace: { workspace_id: 'w1' } });
-    expect(req()).toMatchObject({
-      url: 'https://laptop/s/s%201/api/rpc/workspace.create',
-      method: 'POST',
-      headers: { Authorization: 'Bearer t', 'Content-Type': 'application/json' }
+  it('hands stream frames to their listener, early ones too, and credits the bytes taken', async () => {
+    const { client, core } = await connected();
+    core.out(frame(5, DATA, 'early'));
+    const got: string[] = [];
+    client.listen(5, (kind, p) => got.push(`${kind}:${new TextDecoder().decode(p)}`));
+    core.out(frame(5, DATA, 'late'));
+    expect(got).toEqual(['0:early', '0:late']);
+    const credits = core.frames().filter((f) => f.kind === CREDIT);
+    expect(credits.map((f) => new DataView(f.payload.buffer, f.payload.byteOffset).getUint32(0, true))).toEqual([5, 4]);
+  });
+
+  it('runs Herdr app commands through herdr-core and decodes their answer', async () => {
+    const { client, core } = await connected();
+    const tab = client.createTab('s1', 'claude', '/v', ['claude']);
+    await tick();
+    expect(core.calls().at(-1)).toMatchObject({
+      method: 'machine.exec',
+      params: { argv: ['herdr-app', 'do', 'tab.new', JSON.stringify({ space: 's1', name: 'claude', folder: '/v', focus: false, argv: ['claude'] })] }
     });
-    expect(JSON.parse(req().body)).toEqual({ cwd: '/v', label: 'v', focus: true });
+    core.out(reply(2, { code: 0, stdout: btoa('{"space":"s1","tab":"tb9","terminal":"t9"}') }));
+    expect(await tab).toEqual({ tab_id: 'tb9', pane_id: 't9' });
   });
 
-  it('throws on RPC HTTP errors with the bridge\'s message', async () => {
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    vi.mocked(requestUrl).mockResolvedValue({ status: 500, text: 'down' } as any);
-    await expect(c.closeTab('w1:t1')).rejects.toThrow('Herdr RPC tab.close failed (500): down');
+  it("says when Herdr's window is closed", async () => {
+    const { client, core } = await connected();
+    const closing = client.closeTab('tb1');
+    await tick();
+    core.out(reply(2, { code: 1, stderr: btoa('error: no Herdr window is running') }));
+    await expect(closing).rejects.toThrow('open Herdr');
   });
 
-  it('unwraps snapshot responses with or without a snapshot envelope', async () => {
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: { snapshot: { tabs: [1] } } } as any);
-    expect(await c.snapshot()).toEqual({ tabs: [1] });
-    expect(req().url).toBe('http://laptop/s/herdr-obsidian/api/snapshot');
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: { tabs: [2] } } as any);
-    expect(await c.snapshot()).toEqual({ tabs: [2] });
+  it('on a drop, fails pending calls and closes streams; the next call reconnects', async () => {
+    const { client, core } = await connected();
+    const closed = vi.fn();
+    client.listen(7, closed);
+    const pending = client.call('terminal.list');
+    await tick();
+    core.emit('exit');
+    await expect(pending).rejects.toThrow();
+    expect(closed).toHaveBeenCalledWith(CLOSE, expect.any(Uint8Array));
+    void client.call('terminal.list').catch(() => {});
+    await vi.waitFor(() => expect(cores).toHaveLength(2));
   });
 
-  it('normalises createTab responses of different shapes', async () => {
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: { tab: { tab_id: 't1' }, root_pane: { pane_id: 'p1' } } } as any);
-    expect(await c.createTab('w1', 'shell', false, { A: '1' })).toEqual({ tab: { tab_id: 't1' }, root_pane: { pane_id: 'p1' } });
-    expect(JSON.parse(req().body)).toEqual({ workspace_id: 'w1', label: 'shell', focus: false, env: { A: '1' } });
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json: { tab_id: 't2', pane_id: 'p2' } } as any);
-    expect(await c.createTab('w1')).toEqual({ tab: { tab_id: 't2', pane_id: 'p2' }, root_pane: { pane_id: 'p2' } });
-  });
-
-  it('agentStart retries while the pane shell is not ready yet, and not on other errors', async () => {
-    vi.useFakeTimers();
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    vi.mocked(requestUrl)
-      .mockResolvedValueOnce({ status: 500, text: 'pane w1:p1 is not an available shell' } as any)
-      .mockResolvedValueOnce({ status: 200, json: { ok: true } } as any);
-    const started = c.agentStart('n', 'claude', 'w1:p1');
-    await vi.advanceTimersByTimeAsync(500);
-    expect(await started).toEqual({ ok: true });
-    expect(requestUrl).toHaveBeenCalledTimes(2);
-    vi.mocked(requestUrl).mockResolvedValueOnce({ status: 500, text: 'unknown harness' } as any);
-    await expect(c.agentStart('n', 'nope', 'p')).rejects.toThrow('unknown harness');
-    expect(requestUrl).toHaveBeenCalledTimes(3);
-  });
-
-  it('only sends agent args when there are some', async () => {
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    vi.mocked(requestUrl).mockResolvedValue({ status: 200, json: {} } as any);
-    await c.agentStart('n', 'claude', 'p1');
-    expect(JSON.parse(req().body)).toEqual({ name: 'n', kind: 'claude', pane_id: 'p1', timeout_ms: 60000 });
-    await c.agentStart('n', 'claude', 'p1', ['--x'], 5);
-    expect(JSON.parse(req().body).args).toEqual(['--x']);
-  });
-
-  it('subscribeEvents backs off while the bridge is unreachable, resetting once connected', async () => {
-    vi.useFakeTimers();
-    const c = new HerdrClient({ host: 'laptop', token: 't' });
-    const unsub = await c.subscribeEvents(() => {});
-    for (const ms of [1000, 2000, 4000, 8000]) {
-      const n = FakeWebSocket.instances.length;
-      FakeWebSocket.instances.at(-1)!.serverClose();
-      vi.advanceTimersByTime(ms - 1);
-      expect(FakeWebSocket.instances).toHaveLength(n);
-      vi.advanceTimersByTime(1);
-      expect(FakeWebSocket.instances).toHaveLength(n + 1);
-    }
-    FakeWebSocket.instances.at(-1)!.open();
-    FakeWebSocket.instances.at(-1)!.serverClose();
-    vi.advanceTimersByTime(1000);
-    expect(FakeWebSocket.instances).toHaveLength(6);
-    // Unsubscribing cancels the pending retry.
-    FakeWebSocket.instances.at(-1)!.serverClose();
-    unsub();
-    vi.advanceTimersByTime(120_000);
-    expect(FakeWebSocket.instances).toHaveLength(6);
-  });
-
-  it('subscribeEvents forwards JSON events, ignores junk, reconnects, and stops on unsubscribe', async () => {
-    vi.useFakeTimers();
-    const c = new HerdrClient({ host: 'https://laptop', token: 't&x' });
-    const cb = vi.fn();
-    const unsub = await c.subscribeEvents(cb);
-    const ws = FakeWebSocket.instances[0];
-    expect(ws.url).toBe('wss://laptop/s/herdr-obsidian/ws/session?token=t%26x');
-    ws.message('{"type":"tab.created"}');
-    ws.message('not json');
-    expect(cb).toHaveBeenCalledTimes(1);
-    expect(cb).toHaveBeenCalledWith({ type: 'tab.created' });
-
-    ws.serverClose();
-    expect(cb).toHaveBeenLastCalledWith({ type: 'error', error: 'Bridge unreachable' });
-    vi.advanceTimersByTime(1000);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-
-    unsub();
-    FakeWebSocket.instances[1].serverClose();
-    vi.advanceTimersByTime(10000);
-    expect(FakeWebSocket.instances).toHaveLength(2);
+  it('subscribes to events and reports changes, not heartbeats; close ends it for good', async () => {
+    const { client, core } = await connected();
+    const onChange = vi.fn();
+    client.subscribe(onChange);
+    await tick();
+    core.out(reply(2, { channel: 3, seq: 1, terminals: [] }));
+    await tick();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    core.out(frame(3, DATA, '{"method":"heartbeat"}\n{"method":"event","params":{"type":"st'));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    core.out(frame(3, DATA, 'atus"}}\n'));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    client.close();
+    expect(core.killed).toBe(true);
+    await expect(client.call('terminal.list')).rejects.toThrow('closed');
   });
 });

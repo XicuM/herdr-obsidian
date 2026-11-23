@@ -1,5 +1,4 @@
-import { requestUrl } from 'obsidian';
-import type { RemoteChange } from './vaultSync';
+import { spawn } from 'child_process';
 
 export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 
@@ -22,268 +21,359 @@ export const HARNESS_KINDS = [
 ] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
 
-export interface Agent {
-  agent: string;
-  agent_status: AgentStatus;
-  cwd?: string;
-  pane_id: string;
-  tab_id?: string;
-  workspace_id?: string;
-  terminal_id?: string;
-  state_change_seq?: number;
-  agent_session?: { kind: string; value: string; source: string };
-}
+/** The command that starts an agent, where it isn't the agent's own name. */
+export const AGENT_COMMANDS: Partial<Record<string, string>> = { cursor: 'cursor-agent', kiro: 'kiro-cli' };
 
+/** A Herdr space. */
 export interface Workspace {
   workspace_id: string;
   label: string;
-  active_tab_id?: string;
-  agent_status?: AgentStatus;
-  pane_count?: number;
-  tab_count?: number;
+  folder: string;
 }
 
 export interface Tab {
   tab_id: string;
   workspace_id: string;
-  label?: string;
-  agent_status?: AgentStatus;
-  pane_count?: number;
+  label: string;
 }
 
+/** A terminal in a tab; its id is the terminal's herdr-core address (`t7`). */
 export interface Pane {
   pane_id: string;
   tab_id: string;
   workspace_id: string;
-  cwd?: string;
-  foreground_cwd?: string;
+  cwd: string;
   agent?: string;
-  agent_status?: AgentStatus;
+  agent_status: AgentStatus;
 }
 
 export interface Snapshot {
-  agents: Agent[];
-  panes: Pane[];
-  tabs: Tab[];
   workspaces: Workspace[];
-  focused_workspace_id?: string;
-  focused_tab_id?: string;
-  version?: string;
+  tabs: Tab[];
+  panes: Pane[];
 }
 
-/** What herdr-bridge pushes on `/ws/session`: each new snapshot (wrapped in herdr's reply), why there is none, or an agent asking to show a note. */
-export type BridgeEvent =
-  /** Not from the bridge: the connection (re)opened, so pushes sent while it was down were missed. */
-  | { type: 'connected' }
-  | { type: 'vault_changed'; vault: string; files: RemoteChange[] }
-  | { type: 'snapshot'; data: Snapshot & { snapshot?: Snapshot } }
-  | { type: 'error'; error: string }
-  | { type: 'open'; vault?: string; path: string; heading?: string; line?: number };
+/** Frame kinds on a stream channel. */
+export const DATA = 0, CREDIT = 1, CLOSE = 2, RESIZE = 3;
 
-export interface HerdrClientOptions {
-  host: string;
-  token: string;
-  session?: string;
+export type FrameHandler = (kind: number, payload: Uint8Array) => void;
+
+/** herdr-core's own way to reach itself: it may not be on the PATH Obsidian was started with. */
+const CONNECT = 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; '
+  + '[ -x "$p" ] || { echo "herdr-core is not installed" >&2; exit 127; }; exec "$p" connect';
+
+interface HcTerminal {
+  address: string;
+  cwd?: string;
+  foreground?: { cwd?: string; name?: string } | null;
+  status?: { app?: string; state?: string } | null;
+  labels?: Record<string, string>;
+  turn?: number;
+}
+
+interface LayoutNode {
+  content?: { terminal?: string };
+  children?: LayoutNode[];
+}
+
+/** A terminal's status as Herdr shows it: `error` needs you, and a turn not yet viewed is `done`. */
+export function statusOf(t: HcTerminal): AgentStatus {
+  const state = t.status?.state;
+  if (state === 'idle' && typeof t.turn === 'number') {
+    const seen = Number(t.labels?.['herdr.seen']);
+    if (!Number.isNaN(seen) && t.turn > seen) return 'done';
+  }
+  if (!state) return 'unknown';
+  return state === 'error' ? 'blocked' : (state as AgentStatus);
+}
+
+function terminalsOf(node: LayoutNode | undefined): string[] {
+  if (!node) return [];
+  return [...(node.content?.terminal ? [node.content.terminal] : []), ...(node.children ?? []).flatMap(terminalsOf)];
+}
+
+/** The snapshot of Herdr's layout (`doc.get herdr-app`) and herdr-core's terminals (`terminal.list`). */
+export function buildSnapshot(layout: { spaces?: { id: string; name?: string; folder: string; tabs?: { id: string; name?: string; root?: LayoutNode }[] }[] } | null, terminals: HcTerminal[]): Snapshot {
+  const byAddress = new Map(terminals.map((t) => [t.address, t]));
+  const snap: Snapshot = { workspaces: [], tabs: [], panes: [] };
+  for (const s of layout?.spaces ?? []) {
+    snap.workspaces.push({ workspace_id: s.id, label: s.name || s.folder.split('/').pop() || s.folder, folder: s.folder });
+    for (const tab of s.tabs ?? []) {
+      snap.tabs.push({ tab_id: tab.id, workspace_id: s.id, label: tab.name || '' });
+      for (const address of terminalsOf(tab.root)) {
+        const t = byAddress.get(address);
+        if (!t) continue;
+        const app = t.status ? t.status.app || t.foreground?.name || '' : '';
+        snap.panes.push({
+          pane_id: address,
+          tab_id: tab.id,
+          workspace_id: s.id,
+          cwd: t.foreground?.cwd || t.cwd || '',
+          agent: app.split('-')[0] || undefined,
+          agent_status: statusOf(t)
+        });
+      }
+    }
+  }
+  return snap;
 }
 
 /**
- * Herdr, reached through herdr-bridge over HTTP and WebSockets: on this machine (`127.0.0.1:7788`)
- * or another one (e.g. a laptop over Tailscale, from a phone). No Node APIs, so it runs on mobile too.
+ * herdr-core on this machine, through `herdr-core connect` in framed mode: JSON-RPC on channel 0, and
+ * each terminal stream or event subscription on a channel of its own. Every frame is
+ * `[channel u32 LE][kind u8][len u32 LE][payload]`. Connects on first use and after a drop.
  */
 export class HerdrClient {
-  private httpBase: string;
-  private wsBase: string;
-  private token: string;
-  public readonly session: string;
+  private proc: ReturnType<typeof spawn> | null = null;
+  private ready: Promise<void> | null = null;
+  private calls = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private streams = new Map<number, FrameHandler>();
+  /** Frames for a channel nobody listens to yet: they can come with the reply that opens it. */
+  private early = new Map<number, [number, Uint8Array][]>();
+  private gone = new Set<number>();
+  private nextId = 0;
+  private buf = new Uint8Array(0);
+  private framed = false;
+  private closed = false;
 
-  constructor(opts: HerdrClientOptions) {
-    let raw = opts.host.trim().replace(/\/+$/, '');
-    if (!raw.includes('://')) {
-      raw = `http://${raw}`;
+  /** Starts `herdr-core connect` and says hello; shared by every call until the connection drops. */
+  private connect(): Promise<void> {
+    if (this.ready !== null) return this.ready;
+    if (this.closed) return Promise.reject(new Error('closed'));
+    return (this.ready = this.start());
+  }
+
+  private async start(): Promise<void> {
+    const proc = spawn('/bin/sh', ['-c', CONNECT]);
+    this.proc = proc;
+    this.buf = new Uint8Array(0);
+    this.framed = false;
+    let stderr = '';
+    proc.stderr?.on('data', (d: Uint8Array) => (stderr += text(d)));
+    proc.stdout?.on('data', (d: Uint8Array) => this.read(d));
+    const drop = (why: string) => {
+      if (this.proc !== proc) return;
+      this.proc = null;
+      this.ready = null;
+      this.drop(why || stderr.trim() || 'herdr-core closed the connection');
+    };
+    proc.on('error', (e) => drop(e.message));
+    proc.on('exit', () => drop(''));
+    await new Promise<void>((resolve, reject) => {
+      this.calls.set(0, { resolve: () => resolve(), reject });
+      proc.stdin?.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { generation: 1, framed: true } }) + '\n');
+    });
+  }
+
+  private read(chunk: Uint8Array) {
+    const all = new Uint8Array(this.buf.length + chunk.length);
+    all.set(this.buf);
+    all.set(chunk, this.buf.length);
+    this.buf = all;
+    if (!this.framed) {
+      const nl = this.buf.indexOf(10);
+      if (nl < 0) return;
+      this.framed = true;
+      this.message(text(this.buf.subarray(0, nl)));
+      this.buf = this.buf.subarray(nl + 1);
+    }
+    while (this.buf.length >= 9) {
+      const head = new DataView(this.buf.buffer, this.buf.byteOffset, 9);
+      const len = head.getUint32(5, true);
+      if (this.buf.length < 9 + len) break;
+      const channel = head.getUint32(0, true);
+      const kind = this.buf[4];
+      const payload = this.buf.subarray(9, 9 + len);
+      this.buf = this.buf.subarray(9 + len);
+      if (channel === 0) {
+        this.message(text(payload));
+        continue;
+      }
+      // Every byte taken lets the core send more.
+      if (kind === DATA) this.send(channel, CREDIT, u32(payload.length));
+      const on = this.streams.get(channel);
+      if (on) on(kind, payload);
+      else if (!this.gone.has(channel)) this.early.set(channel, [...(this.early.get(channel) ?? []), [kind, payload]]);
+    }
+  }
+
+  private message(text: string) {
+    let msg: { id?: number; result?: unknown; error?: { message?: string } };
+    try {
+      msg = JSON.parse(text) as typeof msg;
+    } catch {
+      return;
+    }
+    const id = msg.id;
+    const c = id === undefined ? undefined : this.calls.get(id);
+    if (id === undefined || !c) return;
+    this.calls.delete(id);
+    if (msg.error) c.reject(new Error(msg.error.message || 'herdr-core error'));
+    else c.resolve(msg.result);
+  }
+
+  private drop(why: string) {
+    for (const c of this.calls.values()) c.reject(new Error(why));
+    this.calls.clear();
+    const streams = [...this.streams.values()];
+    this.streams.clear();
+    this.early.clear();
+    this.gone.clear();
+    for (const s of streams) s(CLOSE, new Uint8Array());
+  }
+
+  send(channel: number, kind: number, payload: Uint8Array) {
+    const frame = new Uint8Array(9 + payload.length);
+    const head = new DataView(frame.buffer);
+    head.setUint32(0, channel, true);
+    head.setUint8(4, kind);
+    head.setUint32(5, payload.length, true);
+    frame.set(payload, 9);
+    this.proc?.stdin?.write(frame);
+  }
+
+  /** One herdr-core API call (`rpc.discover` lists them). */
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    await this.connect();
+    // Dropped between connecting and now: nothing would ever answer.
+    if (!this.proc) throw new Error('herdr-core closed the connection');
+    const id = ++this.nextId;
+    return new Promise<T>((resolve, reject) => {
+      this.calls.set(id, { resolve: (v) => resolve(v as T), reject });
+      this.send(0, DATA, new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id, method, params })));
+    });
+  }
+
+  /** Takes [channel]'s frames until it closes; a CLOSE frame also comes when the connection drops. */
+  listen(channel: number, onFrame: FrameHandler) {
+    this.streams.set(channel, onFrame);
+    for (const [kind, payload] of this.early.get(channel) ?? []) onFrame(kind, payload);
+    this.early.delete(channel);
+  }
+
+  /** Lets go of [channel], telling the core unless it already closed. */
+  forget(channel: number, tell = true) {
+    if (tell) this.send(channel, CLOSE, new Uint8Array());
+    this.streams.delete(channel);
+    this.early.delete(channel);
+    this.gone.add(channel);
+  }
+
+  /** A Herdr app command (`herdr-app commands`), run through herdr-core. Needs Herdr's window open. */
+  async app<T = Record<string, string>>(command: string, args: Record<string, unknown>): Promise<T> {
+    const res = await this.call<{ code: number; stdout?: string; stderr?: string }>('machine.exec', {
+      argv: ['herdr-app', 'do', command, JSON.stringify(args)],
+      timeout: 20
+    });
+    const out = text(Uint8Array.from(atob(res.stdout ?? ''), (c) => c.charCodeAt(0))).trim();
+    const err = text(Uint8Array.from(atob(res.stderr ?? ''), (c) => c.charCodeAt(0))).trim();
+    if (res.code !== 0) {
+      if (err.includes('no Herdr window')) throw new Error('open Herdr to change its spaces and tabs');
+      throw new Error(out || err || `herdr-app ${command} failed`);
     }
     try {
-      const u = new URL(raw);
-      this.httpBase = `${u.protocol}//${u.host}`;
-      this.wsBase = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}`;
+      return (out ? JSON.parse(out) : {}) as T;
     } catch {
-      this.httpBase = `http://${opts.host}`;
-      this.wsBase = `ws://${opts.host}`;
+      return {} as T;
     }
-    this.token = opts.token.trim();
-    this.session = opts.session || 'herdr-obsidian';
-  }
-
-  getHost(): string {
-    return this.httpBase;
-  }
-
-  isConfigured(): boolean {
-    return !!this.httpBase && !!this.token;
-  }
-
-  private async rpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
-    const url = `${this.httpBase}/s/${encodeURIComponent(this.session)}/api/rpc/${encodeURIComponent(method)}`;
-    const res = await requestUrl({
-      url,
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(params),
-      throw: false
-    });
-    if (res.status >= 400) {
-      throw new Error(`Herdr RPC ${method} failed (${res.status}): ${res.text}`);
-    }
-    return res.json as unknown;
   }
 
   async snapshot(): Promise<Snapshot> {
-    const url = `${this.httpBase}/s/${encodeURIComponent(this.session)}/api/snapshot`;
-    const res = await requestUrl({
-      url,
-      method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${this.token}`
-      },
-      throw: false
-    });
-    if (res.status >= 400) {
-      throw new Error(`Failed to fetch snapshot (${res.status}): ${res.text}`);
-    }
-    const data = res.json as Snapshot & { snapshot?: Snapshot };
-    return data.snapshot || data;
+    const [doc, list] = await Promise.all([
+      this.call<{ value: Parameters<typeof buildSnapshot>[0] }>('doc.get', { name: 'herdr-app' }),
+      this.call<{ terminals: HcTerminal[] }>('terminal.list')
+    ]);
+    return buildSnapshot(doc.value, list.terminals);
   }
 
-  /** The user's light/dark appearance, so the bridge themes this machine's OpenCode to match.
-   * Older bridges have no /api/appearance and answer 404, which is swallowed here. */
-  async setAppearance(mode: 'light' | 'dark'): Promise<void> {
-    const url = `${this.httpBase}/s/${encodeURIComponent(this.session)}/api/appearance`;
-    const res = await requestUrl({
-      url,
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ mode }),
-      throw: false
-    });
-    if (res.status >= 400 && res.status !== 404) {
-      throw new Error(`Failed to set appearance (${res.status}): ${res.text}`);
-    }
+  async createWorkspace(folder: string, label: string): Promise<{ workspace: { workspace_id: string } }> {
+    const res = await this.app('space.new', { folder, name: label, focus: false });
+    return { workspace: { workspace_id: res.space } };
   }
 
-  async createWorkspace(cwd: string, label: string, focus = false): Promise<{ workspace: Workspace }> {
-    return (await this.rpc('workspace.create', { cwd, label, focus })) as { workspace: Workspace };
-  }
-
-  async createTab(
-    workspaceId: string,
-    label?: string | null,
-    focus = false,
-    env?: Record<string, string>
-  ): Promise<{ tab: Tab; root_pane: { pane_id: string } }> {
-    const res = (await this.rpc('tab.create', {
-      workspace_id: workspaceId,
-      label,
-      focus,
-      ...(env ? { env } : {})
-    })) as { tab?: Tab; root_pane?: { pane_id: string }; pane?: { pane_id: string }; pane_id?: string } & Tab;
-    return {
-      tab: res.tab || res,
-      root_pane: res.root_pane || res.pane || { pane_id: res.pane_id }
-    };
+  /** A tab in [workspaceId] running [argv] (the shell when absent) in [folder]. */
+  async createTab(workspaceId: string, name: string, folder: string, argv?: string[]): Promise<{ tab_id: string; pane_id: string }> {
+    const res = await this.app('tab.new', { space: workspaceId, name, folder, focus: false, ...(argv ? { argv } : {}) });
+    return { tab_id: res.tab, pane_id: res.terminal };
   }
 
   async focusTab(tabId: string): Promise<void> {
-    await this.rpc('tab.focus', { tab_id: tabId });
+    await this.app('tab.select', { id: tabId });
   }
 
   async focusWorkspace(workspaceId: string): Promise<void> {
-    await this.rpc('workspace.focus', { workspace_id: workspaceId });
+    await this.app('space.select', { id: workspaceId });
   }
 
   async closeTab(tabId: string): Promise<void> {
-    await this.rpc('tab.close', { tab_id: tabId });
+    await this.app('tab.close', { id: tabId, confirmed: true });
   }
 
-  async renameTab(tabId: string, label: string): Promise<void> {
-    await this.rpc('tab.rename', { tab_id: tabId, label });
+  async renameTab(tabId: string, name: string): Promise<void> {
+    await this.app('tab.rename', { id: tabId, name });
   }
 
-  /** Retries for a while when the new pane's shell isn't ready yet ("is not an available shell"). */
-  async agentStart(
-    name: string,
-    kind: string,
-    paneId: string,
-    args: string[] = [],
-    timeoutMs = 60000
-  ): Promise<unknown> {
-    const start = Date.now();
-    for (;;) {
-      try {
-        return await this.rpc('agent.start', {
-          name,
-          kind,
-          pane_id: paneId,
-          timeout_ms: timeoutMs,
-          ...(args.length ? { args } : {})
-        });
-      } catch (err) {
-        if (!String(err).includes('is not an available shell') || Date.now() - start > 15000) throw err;
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
-      }
-    }
-  }
-
-  async subscribeEvents(cb: (evt: BridgeEvent) => void): Promise<() => void> {
-    const wsUrl = `${this.wsBase}/s/${encodeURIComponent(this.session)}/ws/session?token=${encodeURIComponent(this.token)}`;
-    let ws: WebSocket | null = null;
-    let closed = false;
-    let retryTimer: number | null = null;
-    // Doubles up to a minute while the bridge is unreachable, so an offline phone isn't woken every few seconds.
+  /**
+   * Calls [onChange] on every change to herdr-core's terminals or Herdr's layout; resubscribes after a
+   * drop, backing off up to a minute. Returns the unsubscribe.
+   */
+  subscribe(onChange: () => void): () => void {
+    let stopped = false;
+    let channel: number | null = null;
+    let timer = 0;
     let delay = 1000;
-
-    const connect = () => {
-      if (closed) return;
+    const retry = () => {
+      channel = null;
+      if (stopped) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void start(), delay);
+      delay = Math.min(delay * 2, 60000);
+    };
+    const start = async () => {
       try {
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => {
-          delay = 1000;
-          if (!closed) cb({ type: 'connected' });
-        };
-        ws.onmessage = (event) => {
-          if (closed) return;
-          try {
-            cb(JSON.parse(event.data as string) as BridgeEvent);
-          } catch {
-            // Not JSON: nothing the bridge sends on purpose.
-          }
-        };
-        ws.onclose = () => {
-          if (!closed) {
-            // Shown like the bridge's own errors: there is no live snapshot until it reconnects.
-            cb({ type: 'error', error: 'Bridge unreachable' });
-            retryTimer = window.setTimeout(connect, delay);
-            delay = Math.min(delay * 2, 60000);
-          }
-        };
+        const res = await this.call<{ channel: number }>('events.subscribe');
+        if (stopped) return this.forget(res.channel);
+        channel = res.channel;
+        delay = 1000;
+        let partial = '';
+        const decoder = new TextDecoder();
+        this.listen(res.channel, (kind, payload) => {
+          if (kind === CLOSE) return retry();
+          if (kind !== DATA) return;
+          const lines = (partial + decoder.decode(payload, { stream: true })).split('\n');
+          partial = lines.pop() ?? '';
+          if (lines.some((l) => l && (JSON.parse(l) as { method?: string }).method !== 'heartbeat')) onChange();
+        });
+        onChange();
       } catch {
-        // An invalid URL: the settings must change, which reconnects.
+        retry();
       }
     };
-
-    connect();
-
+    void start();
     return () => {
-      closed = true;
-      if (retryTimer) window.clearTimeout(retryTimer);
-      if (ws) {
-        ws.close();
-        ws = null;
-      }
+      stopped = true;
+      window.clearTimeout(timer);
+      if (channel !== null) this.forget(channel);
     };
   }
+
+  /** Ends the connection for good: nothing reconnects after this. */
+  close() {
+    this.closed = true;
+    const proc = this.proc;
+    this.proc = null;
+    this.ready = null;
+    this.drop('closed');
+    proc?.kill();
+  }
+}
+
+export function u32(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n, true);
+  return b;
+}
+
+function text(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes);
 }

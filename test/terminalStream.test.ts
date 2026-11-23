@@ -1,130 +1,94 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TerminalStream } from '../src/terminalStream';
-import { FakeWebSocket } from './fakeWebSocket';
+import { CLOSE, DATA, RESIZE } from '../src/herdrClient';
 
-let callbacks: { onData: any; onExit: any; onError: any };
-const text = (call: any[]) => new TextDecoder().decode(call[0]);
+const enc = (s: string) => new TextEncoder().encode(s);
+const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+
+let client: any;
+let listeners: Map<number, (kind: number, p: Uint8Array) => void>;
+let sent: { channel: number; kind: number; payload: Uint8Array }[];
+let cb: { onData: any; onExit: any; onError: any };
 
 beforeEach(() => {
-  FakeWebSocket.instances = [];
-  vi.stubGlobal('WebSocket', FakeWebSocket);
-  callbacks = { onData: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
+  listeners = new Map();
+  sent = [];
+  let channel = 0;
+  client = {
+    call: vi.fn(async (method: string) => (method === 'terminal.attach' ? { channel: ++channel, terminal: { turn: 2, labels: { 'herdr.seen': '1' } } } : {})),
+    listen: (ch: number, f: any) => listeners.set(ch, f),
+    send: (ch: number, kind: number, payload: Uint8Array) => sent.push({ channel: ch, kind, payload }),
+    forget: vi.fn()
+  };
+  cb = { onData: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
 });
-afterEach(() => {
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
+afterEach(() => vi.useRealTimers());
 
-const start = (host = 'laptop:7788', cols = 120, rows = 40) => {
-  const s = new TerminalStream(host, 'tok', 'herdr-obsidian', 'w1:p1', callbacks);
-  s.start(cols, rows);
-  return { s, ws: FakeWebSocket.instances[0] };
-};
+const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe('TerminalStream', () => {
-  it('opens the PTY socket with clamped size, token and takeover', () => {
-    const { ws } = start('https://laptop/', 2, 1);
-    expect(ws.url).toBe('wss://laptop/s/herdr-obsidian/ws/term/w1%3Ap1?cols=10&rows=5&token=tok&takeover=1');
-    expect(ws.binaryType).toBe('arraybuffer');
-  });
-
-  it('is running only after the socket opens', () => {
-    const { s, ws } = start();
-    expect(s.isRunning).toBe(false);
-    ws.open();
+  it('attaches with its size, history and colors, and marks the turn seen', async () => {
+    const s = new TerminalStream(client, 't7', cb, { bg: '#ffffff', fg: '#000000' });
+    s.start(100, 30);
+    await flush();
+    expect(client.call).toHaveBeenCalledWith('terminal.attach', {
+      terminal: 't7', cols: 100, rows: 30, history: 1000, display: { bg: '#ffffff', fg: '#000000' }, resumed: false
+    });
+    expect(client.call).toHaveBeenCalledWith('terminal.label', { terminal: 't7', labels: { 'herdr.seen': '2' } });
     expect(s.isRunning).toBe(true);
   });
 
-  it('delivers binary frames, base64 JSON frames, and raw text', () => {
-    const { ws } = start();
-    const bin = new ArrayBuffer(3); // the page's own ArrayBuffer, as a WebSocket delivers it
-    new Uint8Array(bin).set([98, 105, 110]);
-    ws.message(bin);
-    ws.message(JSON.stringify({ bytes: btoa('b64') }));
-    ws.message('plain text');
-    expect(callbacks.onData.mock.calls.map(text)).toEqual(['bin', 'b64', 'plain text']);
+  it('resets before the first paint, then passes output through', async () => {
+    const s = new TerminalStream(client, 't7', cb);
+    s.start(80, 24);
+    await flush();
+    listeners.get(1)!(DATA, enc('paint'));
+    listeners.get(1)!(DATA, enc('more'));
+    expect(cb.onData.mock.calls.map(([b]: [Uint8Array]) => dec(b))).toEqual(['\x1bc', 'paint', 'more']);
   });
 
-  it("closes for good and reports the reason on the bridge's term-closed", () => {
-    vi.useFakeTimers();
-    const { s, ws } = start();
-    ws.open();
-    ws.message(JSON.stringify({ type: 'term-closed', reason: 'terminal attach taken over' }));
-    expect(callbacks.onError).toHaveBeenCalledWith('terminal attach taken over');
-    expect(s.isRunning).toBe(false);
-    ws.message(new Uint8Array([1]).buffer);
-    ws.serverClose(1000);
-    vi.advanceTimersByTime(60_000);
-    expect(callbacks.onData).not.toHaveBeenCalled();
-    expect(callbacks.onExit).not.toHaveBeenCalled();
-    expect(FakeWebSocket.instances).toHaveLength(1); // never steals the pane back
-  });
-
-  it('sends input as bytes, and resize/scroll as JSON, only while open', () => {
-    const { s, ws } = start();
-    s.sendInput('ignored');
-    expect(ws.sent).toEqual([]);
-    ws.open();
+  it('holds input typed while attaching, then sends keys and size on the channel', async () => {
+    const s = new TerminalStream(client, 't7', cb);
+    s.start(80, 24);
+    s.sendInput('early');
+    await flush();
     s.sendInput('ls\r');
-    s.sendInput(new Uint8Array([3]));
-    s.resize(1, 100);
-    s.scroll('up', 0, 4, 7);
-    expect(new TextDecoder().decode(ws.sent[0])).toBe('ls\r');
-    expect(ws.sent[1]).toEqual(new Uint8Array([3]));
-    expect(JSON.parse(ws.sent[2])).toEqual({ cols: 10, rows: 100 });
-    expect(JSON.parse(ws.sent[3])).toEqual({ type: 'terminal.scroll', direction: 'up', lines: 1, column: 4, row: 7 });
+    s.resize(120, 40);
+    expect(sent.slice(0, 2).map((f) => [f.channel, f.kind, dec(f.payload)])).toEqual([[1, DATA, 'early'], [1, DATA, 'ls\r']]);
+    const size = new DataView(sent[2].payload.buffer);
+    expect([sent[2].kind, size.getUint16(0, true), size.getUint16(2, true)]).toEqual([RESIZE, 120, 40]);
   });
 
-  it('reports onExit once when it cannot connect, but not after a local close', () => {
-    const a = start();
-    a.ws.onerror?.({});
-    a.ws.serverClose(1006);
-    expect(callbacks.onExit).toHaveBeenCalledTimes(1);
-    expect(callbacks.onExit).toHaveBeenCalledWith(1006);
-    expect(callbacks.onError).not.toHaveBeenCalled();
-
-    FakeWebSocket.instances = [];
-    callbacks.onExit.mockClear();
-    const b = start();
-    b.s.close();
-    b.ws.serverClose(1000);
-    expect(callbacks.onExit).not.toHaveBeenCalled();
-    b.s.start(80, 24);
-    expect(FakeWebSocket.instances).toHaveLength(1);
+  it('ends when the program exits', async () => {
+    const s = new TerminalStream(client, 't7', cb);
+    s.start(80, 24);
+    await flush();
+    listeners.get(1)!(CLOSE, enc('{"reason":"exited","exit_code":3}'));
+    expect(cb.onExit).toHaveBeenCalledWith(3);
+    expect(s.isRunning).toBe(false);
   });
 
-  it('reconnects a dropped terminal with backoff, at its latest size', () => {
+  it('reattaches after a drop, as resumed, and gives up after a few failures', async () => {
     vi.useFakeTimers();
-    const { s, ws } = start();
-    ws.open();
-    s.resize(100, 30);
-    ws.serverClose(1006);
-    expect(callbacks.onExit).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1000);
-    const again = FakeWebSocket.instances[1];
-    expect(again.url).toContain('cols=100&rows=30');
-    // Retries 2 s, 4 s, 8 s, 16 s apart while the bridge stays away, then gives up.
-    again.serverClose(1006);
-    for (const ms of [2000, 4000, 8000, 16000]) {
-      vi.advanceTimersByTime(ms);
-      FakeWebSocket.instances.at(-1)!.serverClose(1006);
-    }
-    expect(FakeWebSocket.instances).toHaveLength(6);
-    expect(callbacks.onExit).toHaveBeenCalledTimes(1);
+    const s = new TerminalStream(client, 't7', cb);
+    s.start(80, 24);
+    await vi.advanceTimersByTimeAsync(0);
+    listeners.get(1)!(CLOSE, new Uint8Array());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(client.call).toHaveBeenCalledWith('terminal.attach', expect.objectContaining({ resumed: true }));
+    client.call.mockRejectedValue(new Error('unavailable'));
+    listeners.get(2)!(CLOSE, new Uint8Array());
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(cb.onError).toHaveBeenCalledWith('unavailable');
   });
 
-  it('a reconnect that works resets the backoff, and close() cancels a pending one', () => {
-    vi.useFakeTimers();
-    const { s, ws } = start();
-    ws.open();
-    ws.serverClose(1006);
-    vi.advanceTimersByTime(1000);
-    FakeWebSocket.instances[1].open();
-    FakeWebSocket.instances[1].serverClose(1006);
+  it('close lets go of the channel', async () => {
+    const s = new TerminalStream(client, 't7', cb);
+    s.start(80, 24);
+    await flush();
     s.close();
-    vi.advanceTimersByTime(60_000);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(callbacks.onExit).not.toHaveBeenCalled();
+    expect(client.forget).toHaveBeenCalledWith(1);
+    expect(s.isRunning).toBe(false);
   });
 });

@@ -1,97 +1,95 @@
 import { describe, it, expect, vi } from 'vitest';
 import { AgentResolver, compareConversationsByStatus, Conversation } from '../src/resolver';
-import { Snapshot } from '../src/herdrClient';
+import { Pane, Snapshot } from '../src/herdrClient';
 
-const snap = (s: Partial<Snapshot>): Snapshot => ({ agents: [], panes: [], tabs: [], workspaces: [], ...s });
+const snap = (s: Partial<Snapshot>): Snapshot => ({ panes: [], tabs: [], workspaces: [], ...s });
+const pane = (p: Partial<Pane>): Pane => ({ pane_id: 't1', tab_id: 'tb1', workspace_id: 'w1', cwd: '', agent_status: 'unknown', ...p });
 
 describe('findWorkspaceForFolder', () => {
   const resolver = new AgentResolver({ createWorkspace: vi.fn() });
 
-  it('prefers a label match that also has a pane in the folder', () => {
+  it('prefers the space made for the folder', () => {
     const s = snap({
       workspaces: [
-        { workspace_id: 'w1', label: 'vault' },
-        { workspace_id: 'w2', label: 'vault' }
+        { workspace_id: 'w1', label: 'other', folder: '/home/u' },
+        { workspace_id: 'w2', label: 'vault', folder: '/home/u/vault' }
       ],
-      panes: [{ workspace_id: 'w2', cwd: '/home/u/vault' }]
+      panes: [pane({ workspace_id: 'w1', cwd: '/home/u/vault' })]
     });
     expect(resolver.findWorkspaceForFolder(s, '/home/u/vault')?.workspace_id).toBe('w2');
   });
 
-  it('matches by pane cwd when the label differs', () => {
+  it('falls back to a space with a terminal in the folder', () => {
     const s = snap({
-      workspaces: [{ workspace_id: 'w1', label: 'other' }],
-      panes: [{ workspace_id: 'w1', foreground_cwd: '/home/u/vault/' }]
+      workspaces: [{ workspace_id: 'w1', label: 'other', folder: '/home/u' }],
+      panes: [pane({ workspace_id: 'w1', cwd: '/home/u/vault/' })]
     });
     expect(resolver.findWorkspaceForFolder(s, '/home/u/vault')?.workspace_id).toBe('w1');
   });
 
   it('normalises Windows separators and trailing slashes', () => {
-    const s = snap({
-      workspaces: [{ workspace_id: 'w1', label: 'x' }],
-      panes: [{ workspace_id: 'w1', cwd: 'C:\\Users\\u\\vault\\' }]
-    });
+    const s = snap({ workspaces: [{ workspace_id: 'w1', label: 'vault', folder: 'C:\\Users\\u\\vault\\' }] });
     expect(resolver.findWorkspaceForFolder(s, 'C:/Users/u/vault')?.workspace_id).toBe('w1');
   });
 
-  it('falls back to a bare label match', () => {
-    const s = snap({ workspaces: [{ workspace_id: 'w1', label: 'vault' }] });
-    expect(resolver.findWorkspaceForFolder(s, '/elsewhere/vault')?.workspace_id).toBe('w1');
-  });
-
-  it('returns null when nothing matches, tolerating missing arrays', () => {
-    expect(resolver.findWorkspaceForFolder({} as Snapshot, '/home/u/vault')).toBeNull();
+  it('returns null when nothing matches', () => {
+    expect(resolver.findWorkspaceForFolder(snap({}), '/v')).toBeNull();
   });
 });
 
 describe('ensureWorkspace', () => {
-  it('returns the existing workspace without creating one', async () => {
+  it('returns the existing space without creating one', async () => {
     const createWorkspace = vi.fn();
-    const r = new AgentResolver({ createWorkspace });
-    const id = await r.ensureWorkspace('/v/notes', snap({ workspaces: [{ workspace_id: 'w1', label: 'notes' }] }));
-    expect(id).toBe('w1');
+    const resolver = new AgentResolver({ createWorkspace });
+    const s = snap({ workspaces: [{ workspace_id: 'w1', label: 'vault', folder: '/home/u/vault' }] });
+    expect(await resolver.ensureWorkspace('/home/u/vault', s)).toBe('w1');
     expect(createWorkspace).not.toHaveBeenCalled();
   });
 
-  it('creates a workspace labelled after the folder basename', async () => {
-    const createWorkspace = vi.fn().mockResolvedValue({ workspace: { workspace_id: 'new', label: 'notes' } });
-    const r = new AgentResolver({ createWorkspace });
-    expect(await r.ensureWorkspace('/v/notes/', snap({}))).toBe('new');
-    expect(createWorkspace).toHaveBeenCalledWith('/v/notes', 'notes', false);
+  it('creates a space for the folder, named after it', async () => {
+    const createWorkspace = vi.fn(async () => ({ workspace: { workspace_id: 'w9' } }));
+    const resolver = new AgentResolver({ createWorkspace });
+    expect(await resolver.ensureWorkspace('/home/u/vault/', snap({}))).toBe('w9');
+    expect(createWorkspace).toHaveBeenCalledWith('/home/u/vault', 'vault');
   });
 });
 
 describe('buildConversations', () => {
   const resolver = new AgentResolver({ createWorkspace: vi.fn() });
 
-  it('builds one conversation per tab in the vault workspace, sorted by tab id', () => {
+  it("builds one conversation per vault tab with a terminal, in Herdr's order", () => {
     const s = snap({
-      workspaces: [{ workspace_id: 'w1', label: 'vault' }, { workspace_id: 'w9', label: 'zzz' }],
-      tabs: [
-        { tab_id: 'w1:t2', workspace_id: 'w1', label: 'notes', agent_status: 'idle', pane_count: 0 },
-        { tab_id: 'w1:t1', workspace_id: 'w1', label: 'shell', pane_count: 1 },
-        { tab_id: 'w9:t1', workspace_id: 'w9' }
+      workspaces: [
+        { workspace_id: 'w1', label: 'vault', folder: '/v' },
+        { workspace_id: 'w2', label: 'other', folder: '/o' }
       ],
-      panes: [{ workspace_id: 'w1', tab_id: 'w1:t1', pane_id: 'w1:p1', cwd: '/v/vault', agent: 'claude', agent_status: 'blocked' }]
+      tabs: [
+        { tab_id: 'tb2', workspace_id: 'w1', label: 'notes' },
+        { tab_id: 'tb1', workspace_id: 'w1', label: '' },
+        { tab_id: 'tb3', workspace_id: 'w1', label: 'a board' },
+        { tab_id: 'tb4', workspace_id: 'w2', label: 'elsewhere' }
+      ],
+      panes: [
+        pane({ pane_id: 't2', tab_id: 'tb2', agent_status: 'idle' }),
+        pane({ pane_id: 't1', tab_id: 'tb1', agent: 'claude', agent_status: 'working' }),
+        pane({ pane_id: 't4', tab_id: 'tb4', workspace_id: 'w2' })
+      ]
     });
-    expect(resolver.buildConversations(s, '/v/vault')).toEqual([
-      { tab_id: 'w1:t1', workspace_id: 'w1', pane_id: 'w1:p1', agent: 'claude', status: 'blocked', label: 'claude', running: true },
-      // No pane: pane id is derived from the tab id, status falls back to the tab's.
-      { tab_id: 'w1:t2', workspace_id: 'w1', pane_id: 'w1:p2', agent: null, status: 'idle', label: 'notes', running: false }
+    expect(resolver.buildConversations(s, '/v')).toEqual([
+      { tab_id: 'tb2', workspace_id: 'w1', pane_id: 't2', agent: null, status: 'idle', label: 'notes', running: true },
+      { tab_id: 'tb1', workspace_id: 'w1', pane_id: 't1', agent: 'claude', status: 'working', label: 'claude', running: true }
     ]);
   });
 
-  it('returns [] when there is no vault workspace', () => {
-    expect(resolver.buildConversations(snap({}), '/v/vault')).toEqual([]);
+  it('returns [] when there is no vault space', () => {
+    expect(resolver.buildConversations(snap({}), '/v')).toEqual([]);
   });
 });
 
 describe('compareConversationsByStatus', () => {
   it('orders blocked > working > done > idle > unknown, then by label', () => {
-    const c = (status: any, label: string) => ({ status, label }) as Conversation;
-    const sorted = [c('idle', 'a'), c('unknown', 'a'), c('working', 'b'), c('blocked', 'z'), c('working', 'a'), c('done', 'a')]
-      .sort(compareConversationsByStatus)
-      .map((x) => `${x.status}:${x.label}`);
-    expect(sorted).toEqual(['blocked:z', 'working:a', 'working:b', 'done:a', 'idle:a', 'unknown:a']);
+    const c = (label: string, status: string) => ({ label, status }) as Conversation;
+    const list = [c('b', 'idle'), c('a', 'idle'), c('x', 'unknown'), c('y', 'done'), c('z', 'working'), c('w', 'blocked')];
+    expect(list.sort(compareConversationsByStatus).map((x) => x.label)).toEqual(['w', 'z', 'y', 'a', 'b', 'x']);
   });
 });
