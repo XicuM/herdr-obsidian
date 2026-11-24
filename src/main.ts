@@ -1,8 +1,9 @@
 import { App, Editor, MarkdownPreviewView, MarkdownView, Menu, TFile, TFolder, Plugin, PluginSettingTab, SettingDefinitionItem, Notice, FileSystemAdapter, WorkspaceLeaf } from 'obsidian';
 import { promises as fs } from 'fs';
-import { AGENT_COMMANDS, HerdrClient, Snapshot } from './herdrClient';
+import { AGENT_COMMANDS, HerdrClient } from './herdrClient';
 import { Display, TerminalStream, TerminalStreamCallbacks } from './terminalStream';
-import { AgentResolver, Conversation } from './resolver';
+import { Conversation } from './resolver';
+import { getTerminalTheme, hexColor } from './terminalTheme';
 import { HerdrSwitcherModal, HarnessPickerModal, ActionItem } from './switcherModal';
 import { HerdrTerminalView, HERDR_VIEW_TYPE } from './terminalView';
 import { RenameTabModal } from './renameModal';
@@ -42,7 +43,6 @@ The user accepts or rejects each one in Obsidian. Leave the surrounding text unt
 export default class HerdrPlugin extends Plugin {
   settings: HerdrSettings = DEFAULT_SETTINGS;
   private client!: HerdrClient;
-  private resolver!: AgentResolver;
   private unsubscribeEvents: (() => void) | null = null;
   private refreshRunning: Promise<void> = Promise.resolve();
   private refreshQueued: Promise<void> | null = null;
@@ -50,7 +50,6 @@ export default class HerdrPlugin extends Plugin {
   private renderedKey = '';
   private convByTab = new Map<string, Conversation>();
   private currentActiveTabId?: string;
-  private singletonWorkspaceId?: string;
 
   public createTerminalStream(paneId: string, callbacks: TerminalStreamCallbacks, display?: Display) {
     return new TerminalStream(this.client, paneId, callbacks, display);
@@ -123,12 +122,6 @@ export default class HerdrPlugin extends Plugin {
       id: 'close-conversation',
       name: 'Close conversation',
       callback: () => this.pickConversation('close')
-    });
-
-    this.addCommand({
-      id: 'focus-workspace',
-      name: 'Focus vault workspace',
-      callback: () => void this.focusVaultWorkspace()
     });
 
     this.addCommand({
@@ -214,12 +207,11 @@ export default class HerdrPlugin extends Plugin {
     this.disconnect();
   }
 
-  /** Connects to herdr-core: a fresh snapshot on every change it reports, so nothing polls. */
+  /** Connects to herdr-core: the vault's tabs again on every change it reports, so nothing polls. */
   private connect() {
     this.disconnect();
     this.client = new HerdrClient();
-    this.resolver = new AgentResolver(this.client);
-    this.unsubscribeEvents = this.client.subscribe(() => void this.refreshState());
+    this.unsubscribeEvents = this.client.subscribe(this.getVaultFolderPath(), () => void this.refreshState());
   }
 
   private disconnect() {
@@ -234,11 +226,6 @@ export default class HerdrPlugin extends Plugin {
       return adapter.getBasePath();
     }
     return this.app.vault.getName();
-  }
-
-  /** The vault's Herdr space, made for its folder if missing. */
-  private findVaultWorkspace(snapshot: Snapshot): Promise<string> {
-    return this.resolver.ensureWorkspace(this.getVaultFolderPath(), snapshot);
   }
 
   public getConversations(): Conversation[] {
@@ -381,31 +368,24 @@ export default class HerdrPlugin extends Plugin {
     if (this.refreshQueued === null) {
       this.refreshQueued = this.refreshRunning.then(() => {
         this.refreshQueued = null;
-        return (this.refreshRunning = this.fetchSnapshot());
+        return (this.refreshRunning = this.fetchTabs());
       });
     }
     return this.refreshQueued;
   }
 
-  private async fetchSnapshot() {
-    let snapshot: Snapshot;
+  private async fetchTabs() {
+    let convs: Conversation[];
     try {
-      snapshot = await this.client.snapshot();
+      convs = await this.client.tabs(this.getVaultFolderPath());
     } catch {
       // herdr-core is unreachable: its next event, after reconnecting, refreshes.
       return;
     }
-    await this.applySnapshot(snapshot);
+    this.applyTabs(convs);
   }
 
-  private async applySnapshot(snapshot: Snapshot) {
-    try {
-      this.singletonWorkspaceId = await this.findVaultWorkspace(snapshot);
-    } catch {
-      // Creating it failed: retried with the next snapshot.
-    }
-
-    const convs = this.resolver.buildConversations(snapshot, this.getVaultFolderPath());
+  private applyTabs(convs: Conversation[]) {
     this.convByTab = new Map(convs.map((c) => [c.tab_id, c]));
 
     // Re-rendering unchanged tabs would cost battery, and break a drag or double-click in progress.
@@ -465,11 +445,6 @@ export default class HerdrPlugin extends Plugin {
 
   public async closeConversationTab(conv: Conversation) {
     try {
-      const snap = await this.client.snapshot();
-      // The vault's space outlives its last tab.
-      if (snap.tabs.filter((t) => t.workspace_id === conv.workspace_id).length <= 1) {
-        await this.client.createTab(conv.workspace_id, 'shell', this.getVaultFolderPath());
-      }
       await this.client.closeTab(conv.tab_id);
       void this.refreshState();
     } catch (e) {
@@ -481,13 +456,14 @@ export default class HerdrPlugin extends Plugin {
     new HarnessPickerModal(this.app, (kind) => void this.startAgentConversation(kind)).open();
   }
 
-  /** A tab in the vault's space running [argv] (the shell when absent), shown in the view. */
-  private async createVaultTab(name: string, argv?: string[]) {
-    const workspaceId = await this.findVaultWorkspace(await this.client.snapshot());
-    this.singletonWorkspaceId = workspaceId;
-    const { tab_id } = await this.client.createTab(workspaceId, name, this.getVaultFolderPath(), argv);
-    this.currentActiveTabId = tab_id;
-    await this.revealTab(tab_id);
+  /** A new shell tab in the vault folder, shown in the view; returns its terminal's address. */
+  private async createVaultTab(name: string): Promise<string> {
+    const theme = getTerminalTheme(this.settings.themeMode);
+    const folder = this.getVaultFolderPath();
+    const id = await this.client.createTab(folder, name, folder, { bg: hexColor(theme.background), fg: hexColor(theme.foreground) });
+    this.currentActiveTabId = id;
+    await this.revealTab(id);
+    return id;
   }
 
 
@@ -503,7 +479,9 @@ export default class HerdrPlugin extends Plugin {
 
   private async startAgentConversation(kind: string) {
     try {
-      await this.createVaultTab(kind, [AGENT_COMMANDS[kind] ?? kind]);
+      // Typed into the shell, so the agent gets its setup and leaves a prompt behind.
+      const id = await this.createVaultTab(kind);
+      await this.client.typeLine(id, AGENT_COMMANDS[kind] ?? kind);
     } catch (e) {
       new Notice(`Error starting agent: ${(e as Error).message}`);
     }
@@ -517,25 +495,12 @@ export default class HerdrPlugin extends Plugin {
     }
   }
 
-  public async focusVaultWorkspace() {
-    try {
-      const workspaceId = this.singletonWorkspaceId || await this.findVaultWorkspace(await this.client.snapshot());
-      await this.client.focusWorkspace(workspaceId);
-    } catch (e) {
-      new Notice(`Failed to focus workspace: ${(e as Error).message}`);
-    }
-  }
-
   public async diagnoseConnection() {
     const folder = this.getVaultFolderPath();
     let detail = `Vault folder: ${folder}`;
     try {
-      const snapshot = await this.client.snapshot();
-      const ws = this.resolver.findWorkspaceForFolder(snapshot, folder);
-      const convs = this.resolver.buildConversations(snapshot, folder);
-      detail += `\nherdr-core: connected\nWorkspaces: ${snapshot.workspaces.length}`;
-      detail += `\nMatched workspace: ${ws ? `${ws.label} (${ws.workspace_id})` : '(none)'}`;
-      detail += `\nTabs in vault: ${convs.length}`;
+      const convs = await this.client.tabs(folder);
+      detail += `\nherdr-core: connected\nTabs in vault: ${convs.length}`;
       for (const c of convs.slice(0, 10)) {
         detail += `\n- ${c.label}: ${c.status}`;
       }
@@ -544,12 +509,6 @@ export default class HerdrPlugin extends Plugin {
       detail += `\nherdr-core unreachable: ${(e as Error).message}`;
     }
     new Notice(detail, 12000);
-  }
-
-  public focusHerdrTab(tabId: string) {
-    this.client.focusTab(tabId).catch(() => {
-      // Best effort: herdr's own focus only follows along.
-    });
   }
 
   private switchNext() {

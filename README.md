@@ -30,7 +30,7 @@ Notes and agents, side by side — the herdr terminal sits in Obsidian's right s
 ## Requirements
 
 - Desktop [Obsidian](https://obsidian.md) 1.13.0+.
-- The [Herdr](https://herdr.dev) desktop app on the same machine, with its window open: its herdr-core runs the terminals, and the app keeps the spaces and tabs the plugin shows.
+- [herdr-core](https://herdr.dev) on the same machine, which comes with the Herdr desktop app. The app's window doesn't need to be open.
 - For your phone, use [herdr-mobile](https://github.com/XicuM/herdr-mobile) or Herdr's own phone app. Obsidian mobile plugins can't reach herdr-core, so this plugin is desktop-only.
 
 ### Network use
@@ -53,7 +53,7 @@ Only if you approve the one-time offer (or run **Install agent skill**) is `.age
 - Double-click a tab to rename it, right-click for the context menu, middle-click to close.
 - Drag tabs to reorder them; the order is persisted in settings.
 - Keyboard navigation: `Enter` / `Space` activates a tab, `←` / `→` moves focus.
-- The `+` button opens a new shell tab in the vault's space. When no tabs exist, **New terminal tab** does the same without an agent picker.
+- The `+` button opens a new shell tab in the vault folder. When no tabs exist, **New terminal tab** does the same without an agent picker.
 - Mouse wheel and `Shift+PageUp` / `Shift+PageDown` scroll the terminal's history, which herdr-core sends on attach. In full-screen programs the wheel goes to the program.
 - `Ctrl`/`Cmd`+`C` copies a selection, `Ctrl`/`Cmd`+`V` pastes. A real `Ctrl+C` with no selection still sends `SIGINT`.
 - File paths and URLs in the buffer are clickable. `Ctrl`/`Cmd`+click opens the link in a new tab.
@@ -68,7 +68,7 @@ Only if you approve the one-time offer (or run **Install agent skill**) is `.age
 - **Switch terminal tab** opens a fuzzy picker with blocked agents sorted to the top.
 - **Next terminal tab** / **Previous terminal tab** cycle tabs from anywhere, in your tab order.
 - The switcher lists only existing tabs. **Close conversation** opens a separate picker for closing tabs.
-- All herdr harnesses are available: `agy`, `amp`, `claude`, `codex`, `copilot`, `cursor` (runs `cursor-agent`), `devin`, `gemini`, `grok`, `kimi`, `kiro` (runs `kiro-cli`), `maki`, `opencode`, `pi`, and `qwen`. Each starts as a new tab in the vault's space, running that command in the vault folder.
+- All herdr harnesses are available: `agy`, `amp`, `claude`, `codex`, `copilot`, `cursor` (runs `cursor-agent`), `devin`, `gemini`, `grok`, `kimi`, `kiro` (runs `kiro-cli`), `maki`, `opencode`, `pi`, and `qwen`. Each starts as a new shell tab in the vault folder, with the command typed in: the agent gets your shell's setup, and you're back at the prompt when it exits.
 
 ### Drag-and-drop references
 
@@ -112,12 +112,10 @@ Then open **Settings → Community plugins**, reload the plugin list, and enable
 
 ## Getting started
 
-1. Open the Herdr desktop app.
-2. Run **Herdr: Open terminal view** from the command palette. The vault gets a Herdr space for its folder, if it has none yet.
+1. Install the Herdr desktop app, which brings herdr-core.
+2. Run **Herdr: Open terminal view** from the command palette.
 3. Create an agent with **Herdr: New agent conversation**, or open a shell with **Herdr: New terminal tab**.
-4. Tabs you open in Herdr's space for the vault appear here too, and the other way round.
-
-Herdr's window and Obsidian can show the same terminal at once. The one you last typed in, resized or focused sets its size.
+4. The tabs are this vault's own: they don't appear in Herdr's window, and they keep running in herdr-core when Obsidian closes.
 
 ## Commands
 
@@ -128,11 +126,10 @@ Herdr's window and Obsidian can show the same terminal at once. The one you last
 | `Herdr: Next terminal tab` | Cycle to the next terminal tab. |
 | `Herdr: Previous terminal tab` | Cycle to the previous terminal tab. |
 | `Herdr: New agent conversation` | Pick a harness (`claude`, `codex`, `opencode`, `agy`, `grok`, …) and start it. |
-| `Herdr: New terminal tab` | Open a plain shell in the vault workspace. |
+| `Herdr: New terminal tab` | Open a plain shell in the vault folder. |
 | `Herdr: Rename active tab` | Rename the active herdr tab. |
 | `Herdr: Close conversation` | Pick a tab to close. |
-| `Herdr: Focus vault workspace` | Show this vault's space in Herdr's window. |
-| `Herdr: Diagnose connection` | Show whether herdr-core answers, the space match, and tab state. |
+| `Herdr: Diagnose connection` | Show whether herdr-core answers, and the vault's tabs. |
 | `Herdr: Refresh status` | Force a snapshot refresh. |
 
 ## Settings
@@ -145,15 +142,14 @@ Herdr's window and Obsidian can show the same terminal at once. The one you last
 
 ## How it works
 
-- **Transport.** The plugin runs `herdr-core connect` (from `PATH`, else `~/.local/bin`) and speaks herdr-core's framed JSON-RPC over it, as Herdr does to reach other machines. Space and tab changes go through `herdr-app do`, run by herdr-core. Live state comes from herdr-core's event stream, so the plugin never polls. If herdr-core drops, the plugin reconnects with backoff.
-- **Space.** Each vault maps to one Herdr space: the one whose folder is the vault, else one with a terminal there. It is created on demand.
+- **Transport.** The plugin runs `herdr-core connect` (from `PATH`, else `~/.local/bin`) and speaks herdr-core's framed JSON-RPC over it, as Herdr does to reach other machines. Live state comes from herdr-core's event stream, so the plugin never polls. If herdr-core drops, the plugin reconnects with backoff.
+- **Tabs.** Each tab is a herdr-core terminal labelled `obsidian.vault=<vault folder>` and `obsidian.tab=<name>`. Herdr's window only shows terminals with its own `herdr.space` / `herdr.tab` labels, so the vault's tabs stay out of it. They are kept across Obsidian restarts (a lost program becomes a shell), and removed when their program exits.
 - **Status.** A tab's status is its terminal's, as herdr-core reports it. A finished turn shows as done until you look at that terminal, here or in Herdr.
 
 ## Troubleshooting
 
-- **Empty view or connection failure.** Run **Herdr: Diagnose connection**. Check that herdr-core is installed (`herdr-core server status`) and that Herdr's window is open.
-- **"Open Herdr to change its spaces and tabs".** New, renamed and closed tabs go through Herdr's window: open the app.
-- **Wrong or missing tabs.** Run **Herdr: Diagnose connection**; it prints the space match and up to ten tabs.
+- **Empty view or connection failure.** Run **Herdr: Diagnose connection**. Check that herdr-core is installed and running (`herdr-core server status`).
+- **Wrong or missing tabs.** Run **Herdr: Diagnose connection**; it prints up to ten of the vault's tabs.
 - **Agent colors look wrong.** Run `/theme light` or `/theme dark` inside a long-running agent; it only reads the background on startup.
 
 ## Development
@@ -168,12 +164,12 @@ npm run lint   # eslint with Obsidian's review rules (eslint-plugin-obsidianmd)
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.ts` | Plugin lifecycle, commands, settings, workspace creation. |
+| `src/main.ts` | Plugin lifecycle, commands, settings, tab creation. |
 | `src/herdrClient.ts` | herdr-core client: framed JSON-RPC over `herdr-core connect`, snapshots, live updates, Herdr app commands. |
 | `src/terminalStream.ts` | One terminal's stream from herdr-core. |
 | `src/terminalView.ts` | xterm.js view, tab bar, input, links, drag-and-drop. |
 | `src/terminalTheme.ts` | Obsidian CSS-variable palette and fallbacks. |
-| `src/resolver.ts` | Vault space and tab mapping, status sorting. |
+| `src/resolver.ts` | The tab type and status sorting. |
 | `src/switcherModal.ts`, `src/renameModal.ts` | Fuzzy switcher and rename dialog. |
 | `styles.css` | Native-style tab bar, status dots, full-bleed layout. |
 

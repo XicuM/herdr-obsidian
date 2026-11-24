@@ -110,3 +110,12 @@ export function getTerminalTheme(mode: 'auto' | 'dark' | 'light'): TerminalTheme
     brightWhite: '#ffffff'
   };
 }
+
+/** A CSS color as `#rrggbb`, which herdr-core takes; undefined for anything else. */
+export function hexColor(css: string): string | undefined {
+  const c = css.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(c)) return c;
+  if (/^#[0-9a-f]{3}$/.test(c)) return `#${[...c.slice(1)].map((d) => d + d).join('')}`;
+  const m = c.match(/^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/);
+  return m ? `#${m.slice(1, 4).map((n) => Math.min(255, Number(n)).toString(16).padStart(2, '0')).join('')}` : undefined;
+}

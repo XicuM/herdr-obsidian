@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
-import { buildSnapshot, statusOf, HerdrClient, CLOSE, CREDIT, DATA } from '../src/herdrClient';
+import { conversationsOf, statusOf, HerdrClient, CLOSE, CREDIT, DATA } from '../src/herdrClient';
 
 /** A stand-in for `herdr-core connect`: records what the client writes, and replies on request. */
 class FakeCore extends EventEmitter {
@@ -80,31 +80,19 @@ describe('statusOf', () => {
   });
 });
 
-describe('buildSnapshot', () => {
-  it("maps Herdr's spaces and tabs, and the terminals in each tab's layout", () => {
-    const layout = {
-      spaces: [{
-        id: 's1', name: '', folder: '/home/u/vault',
-        tabs: [
-          { id: 'tb1', name: 'notes', root: { children: [{ content: { terminal: 't1' } }, { children: [{ content: { terminal: 't2' } }] }] } },
-          { id: 'tb2', root: { content: {} } }
-        ]
-      }]
-    };
-    const snap = buildSnapshot(layout, [
-      { address: 't1', cwd: '/home/u/vault', foreground: { cwd: '/home/u/vault/sub', name: 'claude' }, status: { app: 'claude', state: 'working' } },
-      { address: 't2', cwd: '/home/u/vault', status: { app: 'pi-coding-agent', state: 'idle' } }
+describe('conversationsOf', () => {
+  it('lists live terminals oldest first, named by label, a plain shell running an agent by the agent', () => {
+    const convs = conversationsOf([
+      { address: 't3', created_ms: 3, labels: { 'obsidian.tab': 'notes' }, status: { app: 'claude', state: 'working' } },
+      { address: 't1', created_ms: 1, labels: { 'obsidian.tab': 'shell' }, status: { app: 'pi-coding-agent', state: 'idle' } },
+      { address: 't2', created_ms: 2, labels: { 'obsidian.tab': 'shell' } },
+      { address: 't4', created_ms: 4, state: 'finished', labels: { 'obsidian.tab': 'gone' } }
     ]);
-    expect(snap.workspaces).toEqual([{ workspace_id: 's1', label: 'vault', folder: '/home/u/vault' }]);
-    expect(snap.tabs).toEqual([{ tab_id: 'tb1', workspace_id: 's1', label: 'notes' }, { tab_id: 'tb2', workspace_id: 's1', label: '' }]);
-    expect(snap.panes).toEqual([
-      { pane_id: 't1', tab_id: 'tb1', workspace_id: 's1', cwd: '/home/u/vault/sub', agent: 'claude', agent_status: 'working' },
-      { pane_id: 't2', tab_id: 'tb1', workspace_id: 's1', cwd: '/home/u/vault', agent: 'pi', agent_status: 'idle' }
+    expect(convs).toEqual([
+      { tab_id: 't1', pane_id: 't1', agent: 'pi', status: 'idle', label: 'pi', running: true },
+      { tab_id: 't2', pane_id: 't2', agent: null, status: 'unknown', label: 'shell', running: true },
+      { tab_id: 't3', pane_id: 't3', agent: 'claude', status: 'working', label: 'notes', running: true }
     ]);
-  });
-
-  it('tolerates no layout (Herdr never opened)', () => {
-    expect(buildSnapshot(null, [])).toEqual({ workspaces: [], tabs: [], panes: [] });
   });
 });
 
@@ -138,24 +126,47 @@ describe('HerdrClient', () => {
     expect(credits.map((f) => new DataView(f.payload.buffer, f.payload.byteOffset).getUint32(0, true))).toEqual([5, 4]);
   });
 
-  it('runs Herdr app commands through herdr-core and decodes their answer', async () => {
+  it("keeps the vault's tabs as its own labelled terminals, outside Herdr's spaces", async () => {
     const { client, core } = await connected();
-    const tab = client.createTab('s1', 'claude', '/v', ['claude']);
+    const tabs = client.tabs('/v');
+    await tick();
+    expect(core.calls().at(-1)).toMatchObject({ method: 'terminal.list', params: { labels: { 'obsidian.vault': '/v' } } });
+    core.out(reply(2, { terminals: [{ address: 't9', labels: { 'obsidian.tab': 'notes' } }] }));
+    expect((await tabs).map((c) => c.label)).toEqual(['notes']);
+
+    const created = client.createTab('/v', 'claude', '/v', { bg: '#ffffff' });
     await tick();
     expect(core.calls().at(-1)).toMatchObject({
-      method: 'machine.exec',
-      params: { argv: ['herdr-app', 'do', 'tab.new', JSON.stringify({ space: 's1', name: 'claude', folder: '/v', focus: false, argv: ['claude'] })] }
+      method: 'terminal.run',
+      params: { cwd: '/v', labels: { 'obsidian.vault': '/v', 'obsidian.tab': 'claude' }, keep: true, rm: true, no_parent: true, display: { bg: '#ffffff' } }
     });
-    core.out(reply(2, { code: 0, stdout: btoa('{"space":"s1","tab":"tb9","terminal":"t9"}') }));
-    expect(await tab).toEqual({ tab_id: 'tb9', pane_id: 't9' });
+    core.out(reply(3, { address: 't10' }));
+    expect(await created).toBe('t10');
   });
 
-  it("says when Herdr's window is closed", async () => {
+  it('types lines, renames and closes tabs through herdr-core', async () => {
     const { client, core } = await connected();
-    const closing = client.closeTab('tb1');
+    void client.typeLine('t10', 'claude');
+    void client.renameTab('t10', 'review');
+    void client.closeTab('t10');
     await tick();
-    core.out(reply(2, { code: 1, stderr: btoa('error: no Herdr window is running') }));
-    await expect(closing).rejects.toThrow('open Herdr');
+    expect(core.calls().slice(1).map((c) => [c.method, c.params])).toEqual([
+      ['terminal.send', { terminal: 't10', text: 'claude' }],
+      ['terminal.label', { terminal: 't10', labels: { 'obsidian.tab': 'review' } }],
+      ['terminal.kill', { terminal: 't10' }]
+    ]);
+  });
+
+  it('closing a tab herdr-core already removed is no failure', async () => {
+    const { client, core } = await connected();
+    const closing = client.closeTab('t10');
+    await tick();
+    core.out(frame(0, DATA, JSON.stringify({ jsonrpc: '2.0', id: 2, error: { message: 't10 was removed', data: { kind: 'not_found' } } })));
+    await expect(closing).resolves.toBeUndefined();
+    const failing = client.closeTab('t11');
+    await tick();
+    core.out(frame(0, DATA, JSON.stringify({ jsonrpc: '2.0', id: 3, error: { message: 'unavailable', data: { kind: 'unavailable' } } })));
+    await expect(failing).rejects.toThrow('unavailable');
   });
 
   it('on a drop, fails pending calls and closes streams; the next call reconnects', async () => {
@@ -174,8 +185,9 @@ describe('HerdrClient', () => {
   it('subscribes to events and reports changes, not heartbeats; close ends it for good', async () => {
     const { client, core } = await connected();
     const onChange = vi.fn();
-    client.subscribe(onChange);
+    client.subscribe('/v', onChange);
     await tick();
+    expect(core.calls().at(-1)).toMatchObject({ method: 'events.subscribe', params: { labels: { 'obsidian.vault': '/v' } } });
     core.out(reply(2, { channel: 3, seq: 1, terminals: [] }));
     await tick();
     expect(onChange).toHaveBeenCalledTimes(1);

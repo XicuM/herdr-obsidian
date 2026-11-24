@@ -4,7 +4,7 @@ import { IBufferLine, ILink, Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Conversation } from './resolver';
 import { TerminalStream } from './terminalStream';
-import { getTerminalTheme, TerminalThemeColors } from './terminalTheme';
+import { getTerminalTheme, hexColor, TerminalThemeColors } from './terminalTheme';
 import type HerdrPlugin from './main';
 
 export const HERDR_VIEW_TYPE = 'herdr-obsidian-terminal-view';
@@ -26,15 +26,6 @@ function trackPhysicalModifiers(): void {
   document.addEventListener('keyup', (event) => {
     if (event.key === 'Control') physicalControlHeld = false;
   }, true);
-}
-
-/** A CSS color as `#rrggbb`, which herdr-core takes; undefined for anything else. */
-function hexColor(css: string): string | undefined {
-  const c = css.trim().toLowerCase();
-  if (/^#[0-9a-f]{6}$/.test(c)) return c;
-  if (/^#[0-9a-f]{3}$/.test(c)) return `#${[...c.slice(1)].map((d) => d + d).join('')}`;
-  const m = c.match(/^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/);
-  return m ? `#${m.slice(1, 4).map((n) => Math.min(255, Number(n)).toString(16).padStart(2, '0')).join('')}` : undefined;
 }
 
 /** The local tab asking to install the agent skill; herdr knows nothing of it. */
@@ -810,10 +801,7 @@ export class HerdrTerminalView extends ItemView {
   public switchToTab(conv: Conversation) {
     const streamAlive = !!this.stream?.isRunning && !this.streamErrored;
     const isSameTab = this.currentTabId === conv.tab_id && this.currentPaneId === conv.pane_id;
-    if (isSameTab && streamAlive) {
-      this.plugin.focusHerdrTab(conv.tab_id);
-      return;
-    }
+    if (isSameTab && streamAlive) return;
     // Same tab but stream dead/errored: force re-attach.
     this.currentTabId = conv.tab_id;
     this.currentPaneId = conv.pane_id;
@@ -821,7 +809,6 @@ export class HerdrTerminalView extends ItemView {
     this.renderTabs();
     this.updateDetectedBackground();
     this.attachToPane(conv.pane_id, true);
-    this.plugin.focusHerdrTab(conv.tab_id);
   }
 
   public focusPane(paneId: string) {

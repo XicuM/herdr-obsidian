@@ -5,12 +5,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync } fro
 import { tmpdir } from 'os';
 import { join } from 'path';
 import HerdrPlugin from '../src/main';
-import { AgentResolver } from '../src/resolver';
 import { HerdrClient } from '../src/herdrClient';
 import { TerminalStream } from '../src/terminalStream';
 
 const conv = (n: number, status = 'idle') => ({
-  tab_id: `w1:t${n}`, workspace_id: 'w1', pane_id: `w1:p${n}`, agent: null, status, label: `tab${n}`, running: true
+  tab_id: `t${n}`, pane_id: `t${n}`, agent: null, status, label: `tab${n}`, running: true
 }) as any;
 
 let plugin: any; // private members are exercised directly
@@ -32,15 +31,13 @@ beforeEach(async () => {
   plugin = new HerdrPlugin(app as any, {} as any);
   await plugin.loadSettings();
   client = {
-    snapshot: vi.fn(),
+    tabs: vi.fn(),
     createTab: vi.fn(),
+    typeLine: vi.fn(),
     closeTab: vi.fn(),
-    focusTab: vi.fn(async () => {}),
-    createWorkspace: vi.fn(),
     close: vi.fn()
   };
   plugin.client = client;
-  plugin.resolver = new AgentResolver(client);
   plugin.saveSettings = vi.fn();
 });
 
@@ -70,90 +67,80 @@ describe('settings', () => {
 
 describe('tab ordering', () => {
   beforeEach(() => {
-    plugin.convByTab = new Map([1, 2, 3].map((n) => [`w1:t${n}`, conv(n)]));
+    plugin.convByTab = new Map([1, 2, 3].map((n) => [`t${n}`, conv(n)]));
   });
   const ids = () => plugin.getConversations().map((c: any) => c.tab_id);
 
   it('applies the saved tab order, unknown tabs last', () => {
-    plugin.settings.tabOrder = ['w1:t3', 'w1:t1'];
-    expect(ids()).toEqual(['w1:t3', 'w1:t1', 'w1:t2']);
+    plugin.settings.tabOrder = ['t3', 't1'];
+    expect(ids()).toEqual(['t3', 't1', 't2']);
   });
 
   it('reorders before or after a target and persists the order', async () => {
-    await plugin.reorderTab('w1:t3', 'w1:t1', true);
-    expect(ids()).toEqual(['w1:t3', 'w1:t1', 'w1:t2']);
-    await plugin.reorderTab('w1:t3', 'w1:t2', false);
-    expect(ids()).toEqual(['w1:t1', 'w1:t2', 'w1:t3']);
+    await plugin.reorderTab('t3', 't1', true);
+    expect(ids()).toEqual(['t3', 't1', 't2']);
+    await plugin.reorderTab('t3', 't2', false);
+    expect(ids()).toEqual(['t1', 't2', 't3']);
     expect(plugin.saveSettings).toHaveBeenCalledTimes(2);
   });
 
   it('no-ops when reordering a tab onto itself', async () => {
-    await plugin.reorderTab('w1:t1', 'w1:t1', true);
-    expect(ids()).toEqual(['w1:t1', 'w1:t2', 'w1:t3']);
+    await plugin.reorderTab('t1', 't1', true);
+    expect(ids()).toEqual(['t1', 't2', 't3']);
     expect(plugin.saveSettings).not.toHaveBeenCalled();
   });
 
   it('next/prev cycle through tabs', async () => {
     plugin.activateConversation = vi.fn();
-    plugin.currentActiveTabId = 'w1:t3';
+    plugin.currentActiveTabId = 't3';
     plugin.switchNext();
     expect(plugin.activateConversation).toHaveBeenLastCalledWith(conv(1));
-    plugin.currentActiveTabId = 'w1:t1';
+    plugin.currentActiveTabId = 't1';
     plugin.switchPrev();
     expect(plugin.activateConversation).toHaveBeenLastCalledWith(conv(3));
   });
 });
 
-const vaultSnapshot = (tabs: string[]) => ({
-  workspaces: [{ workspace_id: 'w1', label: 'vault', folder: 'vault' }],
-  tabs: tabs.map((t) => ({ tab_id: `w1:${t}`, workspace_id: 'w1', label: t })),
-  panes: tabs.map((t) => ({ pane_id: t, tab_id: `w1:${t}`, workspace_id: 'w1', cwd: 'vault', agent_status: 'idle' }))
-});
+const tabs = (...labels: string[]) => labels.map((l, i) => ({ ...conv(i + 1), label: l }));
 
 describe('refreshState', () => {
-  it('builds conversations for the vault space', async () => {
-    client.snapshot.mockResolvedValue(vaultSnapshot(['a', 'b']));
+  it("lists the vault's tabs from herdr-core", async () => {
+    plugin.app.vault.adapter = new FileSystemAdapter('/home/u/vault');
+    client.tabs.mockResolvedValue(tabs('a', 'b'));
     await plugin.refreshState();
+    expect(client.tabs).toHaveBeenCalledWith('/home/u/vault');
     expect(plugin.getConversations().map((c: any) => c.label)).toEqual(['a', 'b']);
-    expect(plugin.singletonWorkspaceId).toBe('w1');
   });
 
-  it('keeps the old conversations when the snapshot fails', async () => {
-    plugin.convByTab = new Map([['w1:t1', conv(1)]]);
-    client.snapshot.mockRejectedValue(new Error('down'));
+  it('keeps the old conversations when herdr-core is unreachable', async () => {
+    plugin.convByTab = new Map([['t1', conv(1)]]);
+    client.tabs.mockRejectedValue(new Error('down'));
     await plugin.refreshState();
     expect(plugin.getConversations()).toHaveLength(1);
   });
 
-  it('only re-renders the tab bar when the conversations changed', async () => {
+  it('only re-renders the tab bar when the conversations changed', () => {
     const view = { renderTabs: vi.fn() };
     plugin.getTerminalView = () => view;
-    await plugin.applySnapshot(vaultSnapshot(['a']));
-    await plugin.applySnapshot(vaultSnapshot(['a']));
+    plugin.applyTabs(tabs('a'));
+    plugin.applyTabs(tabs('a'));
     expect(view.renderTabs).toHaveBeenCalledTimes(1);
-    await plugin.applySnapshot(vaultSnapshot(['a', 'b']));
+    plugin.applyTabs(tabs('a', 'b'));
     expect(view.renderTabs).toHaveBeenCalledTimes(2);
-  });
-
-  it("creates the vault's space when Herdr has none", async () => {
-    client.snapshot.mockResolvedValue({ workspaces: [], tabs: [], panes: [] });
-    client.createWorkspace.mockResolvedValue({ workspace: { workspace_id: 'w9' } });
-    plugin.app.vault.adapter = new FileSystemAdapter('/home/u/notes');
-    await plugin.refreshState();
-    expect(client.createWorkspace).toHaveBeenCalledWith('/home/u/notes', 'notes');
-    expect(plugin.singletonWorkspaceId).toBe('w9');
   });
 });
 
 describe('live updates', () => {
-  it('refreshes on every change herdr-core reports; disconnect stops them and closes the client', () => {
+  it("refreshes on every change to the vault's terminals; disconnect stops them and closes the client", () => {
+    plugin.app.vault.adapter = new FileSystemAdapter('/home/u/vault');
     const unsub = vi.fn();
     let onChange!: () => void;
     const close = vi.fn();
-    vi.spyOn(HerdrClient.prototype, 'subscribe').mockImplementation((cb) => ((onChange = cb), unsub));
+    const subscribe = vi.spyOn(HerdrClient.prototype, 'subscribe').mockImplementation((_vault, cb) => ((onChange = cb), unsub));
     vi.spyOn(HerdrClient.prototype, 'close').mockImplementation(close);
     plugin.refreshState = vi.fn();
     plugin.connect();
+    expect(subscribe).toHaveBeenCalledWith('/home/u/vault', expect.any(Function));
     onChange();
     expect(plugin.refreshState).toHaveBeenCalledOnce();
     plugin.disconnect();
@@ -165,30 +152,29 @@ describe('live updates', () => {
 describe('new tabs', () => {
   beforeEach(() => {
     plugin.app.vault.adapter = new FileSystemAdapter('/home/u/vault');
-    client.snapshot.mockResolvedValue({ workspaces: [{ workspace_id: 'w1', label: 'vault', folder: '/home/u/vault' }], tabs: [], panes: [] });
-    client.createTab.mockResolvedValue({ tab_id: 'w1:t9', pane_id: 't9' });
+    client.createTab.mockResolvedValue('t9');
     plugin.revealTab = vi.fn();
   });
 
-  it('starts an agent by its command, in the vault folder', async () => {
+  it('opens a shell in the vault folder with the terminal colors, shows it, then types the agent command', async () => {
+    plugin.settings.themeMode = 'light';
     await plugin.startAgentConversation('claude');
     await plugin.startAgentConversation('cursor');
-    expect(client.createTab.mock.calls).toEqual([
-      ['w1', 'claude', '/home/u/vault', ['claude']],
-      ['w1', 'cursor', '/home/u/vault', ['cursor-agent']]
-    ]);
-    expect(plugin.revealTab).toHaveBeenCalledWith('w1:t9');
+    expect(client.createTab).toHaveBeenCalledWith('/home/u/vault', 'claude', '/home/u/vault', { bg: '#ffffff', fg: '#1f2328' });
+    expect(plugin.revealTab).toHaveBeenCalledWith('t9');
+    expect(client.typeLine.mock.calls).toEqual([['t9', 'claude'], ['t9', 'cursor-agent']]);
   });
 
   it('opens a shell tab', async () => {
     await plugin.newShellTab();
-    expect(client.createTab).toHaveBeenCalledWith('w1', 'shell', '/home/u/vault', undefined);
+    expect(client.createTab).toHaveBeenCalledWith('/home/u/vault', 'shell', '/home/u/vault', expect.any(Object));
+    expect(client.typeLine).not.toHaveBeenCalled();
   });
 
-  it('reports failures, such as Herdr being closed', async () => {
-    client.createTab.mockRejectedValue(new Error('open Herdr to change its spaces and tabs'));
+  it('reports failures', async () => {
+    client.createTab.mockRejectedValue(new Error('herdr-core is not installed'));
     await plugin.startAgentConversation('claude');
-    expect(notices).toEqual(['Error starting agent: open Herdr to change its spaces and tabs']);
+    expect(notices).toEqual(['Error starting agent: herdr-core is not installed']);
   });
 });
 
@@ -197,43 +183,36 @@ describe('closeConversationTab', () => {
     plugin.refreshState = vi.fn();
   });
 
-  it('opens a shell first when closing the last tab, so the space survives', async () => {
-    client.snapshot.mockResolvedValue(vaultSnapshot(['t1']));
+  it("ends the tab's terminal", async () => {
     await plugin.closeConversationTab(conv(1));
-    expect(client.createTab).toHaveBeenCalledWith('w1', 'shell', 'vault');
-    expect(client.closeTab).toHaveBeenCalledWith('w1:t1');
-  });
-
-  it('just closes when other tabs remain', async () => {
-    client.snapshot.mockResolvedValue(vaultSnapshot(['t1', 't2']));
-    await plugin.closeConversationTab(conv(1));
-    expect(client.createTab).not.toHaveBeenCalled();
+    expect(client.closeTab).toHaveBeenCalledWith('t1');
+    expect(plugin.refreshState).toHaveBeenCalled();
   });
 
   it('reports failures', async () => {
-    client.snapshot.mockRejectedValue(new Error('down'));
+    client.closeTab.mockRejectedValue(new Error('down'));
     await plugin.closeConversationTab(conv(1));
     expect(notices).toEqual(['Failed to close tab: down']);
   });
 });
 
 describe('refresh coalescing', () => {
-  it('runs one snapshot request at a time, and calls made meanwhile share one follow-up', async () => {
+  it('runs one tab listing at a time, and calls made meanwhile share one follow-up', async () => {
     let release!: () => void;
-    client.snapshot.mockImplementation(() => new Promise((r) => (release = () => r({ workspaces: [], tabs: [], panes: [] }))));
+    client.tabs.mockImplementation(() => new Promise((r) => (release = () => r([]))));
     const first = plugin.refreshState();
     await Promise.resolve();
     await Promise.resolve();
     const second = plugin.refreshState();
     const third = plugin.refreshState();
     expect(second).toBe(third);
-    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    expect(client.tabs).toHaveBeenCalledTimes(1);
     release();
     await first;
-    await vi.waitFor(() => expect(client.snapshot).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(client.tabs).toHaveBeenCalledTimes(2));
     release();
     await second;
-    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(client.tabs).toHaveBeenCalledTimes(2);
   });
 });
 

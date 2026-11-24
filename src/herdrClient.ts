@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import type { Conversation } from './resolver';
 
 export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 
@@ -24,34 +25,12 @@ export type HarnessKind = (typeof HARNESS_KINDS)[number];
 /** The command that starts an agent, where it isn't the agent's own name. */
 export const AGENT_COMMANDS: Partial<Record<string, string>> = { cursor: 'cursor-agent', kiro: 'kiro-cli' };
 
-/** A Herdr space. */
-export interface Workspace {
-  workspace_id: string;
-  label: string;
-  folder: string;
-}
-
-export interface Tab {
-  tab_id: string;
-  workspace_id: string;
-  label: string;
-}
-
-/** A terminal in a tab; its id is the terminal's herdr-core address (`t7`). */
-export interface Pane {
-  pane_id: string;
-  tab_id: string;
-  workspace_id: string;
-  cwd: string;
-  agent?: string;
-  agent_status: AgentStatus;
-}
-
-export interface Snapshot {
-  workspaces: Workspace[];
-  tabs: Tab[];
-  panes: Pane[];
-}
+/**
+ * The labels that make a terminal one of this plugin's tabs. Herdr's window shows only terminals with
+ * its own `herdr.space` / `herdr.tab` labels, so these stay out of it.
+ */
+export const VAULT_LABEL = 'obsidian.vault';
+export const NAME_LABEL = 'obsidian.tab';
 
 /** Frame kinds on a stream channel. */
 export const DATA = 0, CREDIT = 1, CLOSE = 2, RESIZE = 3;
@@ -64,16 +43,12 @@ const CONNECT = 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; '
 
 interface HcTerminal {
   address: string;
-  cwd?: string;
-  foreground?: { cwd?: string; name?: string } | null;
+  state?: string;
+  created_ms?: number;
+  foreground?: { name?: string } | null;
   status?: { app?: string; state?: string } | null;
   labels?: Record<string, string>;
   turn?: number;
-}
-
-interface LayoutNode {
-  content?: { terminal?: string };
-  children?: LayoutNode[];
 }
 
 /** A terminal's status as Herdr shows it: `error` needs you, and a turn not yet viewed is `done`. */
@@ -87,35 +62,23 @@ export function statusOf(t: HcTerminal): AgentStatus {
   return state === 'error' ? 'blocked' : (state as AgentStatus);
 }
 
-function terminalsOf(node: LayoutNode | undefined): string[] {
-  if (!node) return [];
-  return [...(node.content?.terminal ? [node.content.terminal] : []), ...(node.children ?? []).flatMap(terminalsOf)];
-}
-
-/** The snapshot of Herdr's layout (`doc.get herdr-app`) and herdr-core's terminals (`terminal.list`). */
-export function buildSnapshot(layout: { spaces?: { id: string; name?: string; folder: string; tabs?: { id: string; name?: string; root?: LayoutNode }[] }[] } | null, terminals: HcTerminal[]): Snapshot {
-  const byAddress = new Map(terminals.map((t) => [t.address, t]));
-  const snap: Snapshot = { workspaces: [], tabs: [], panes: [] };
-  for (const s of layout?.spaces ?? []) {
-    snap.workspaces.push({ workspace_id: s.id, label: s.name || s.folder.split('/').pop() || s.folder, folder: s.folder });
-    for (const tab of s.tabs ?? []) {
-      snap.tabs.push({ tab_id: tab.id, workspace_id: s.id, label: tab.name || '' });
-      for (const address of terminalsOf(tab.root)) {
-        const t = byAddress.get(address);
-        if (!t) continue;
-        const app = t.status ? t.status.app || t.foreground?.name || '' : '';
-        snap.panes.push({
-          pane_id: address,
-          tab_id: tab.id,
-          workspace_id: s.id,
-          cwd: t.foreground?.cwd || t.cwd || '',
-          agent: app.split('-')[0] || undefined,
-          agent_status: statusOf(t)
-        });
-      }
-    }
-  }
-  return snap;
+/** A vault's tabs from its terminals: live ones, oldest first, named by their label; a plain shell tab running an agent by the agent. */
+export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
+  return terminals
+    .filter((t) => t.state !== 'finished')
+    .sort((a, b) => (a.created_ms ?? 0) - (b.created_ms ?? 0))
+    .map((t) => {
+      const app = t.status ? t.status.app || t.foreground?.name || '' : '';
+      const agent = app.split('-')[0] || null;
+      return {
+        tab_id: t.address,
+        pane_id: t.address,
+        agent,
+        status: statusOf(t),
+        label: (t.labels?.[NAME_LABEL] !== 'shell' && t.labels?.[NAME_LABEL]) || agent || 'shell',
+        running: true
+      };
+    });
 }
 
 /**
@@ -198,7 +161,7 @@ export class HerdrClient {
   }
 
   private message(text: string) {
-    let msg: { id?: number; result?: unknown; error?: { message?: string } };
+    let msg: { id?: number; result?: unknown; error?: { message?: string; data?: { kind?: string } } };
     try {
       msg = JSON.parse(text) as typeof msg;
     } catch {
@@ -208,7 +171,8 @@ export class HerdrClient {
     const c = id === undefined ? undefined : this.calls.get(id);
     if (id === undefined || !c) return;
     this.calls.delete(id);
-    if (msg.error) c.reject(new Error(msg.error.message || 'herdr-core error'));
+    // The error's `kind` (`not_found`, `unavailable`…) rides along for callers that tell them apart.
+    if (msg.error) c.reject(Object.assign(new Error(msg.error.message || 'herdr-core error'), { kind: msg.error.data?.kind }));
     else c.resolve(msg.result);
   }
 
@@ -259,65 +223,51 @@ export class HerdrClient {
     this.gone.add(channel);
   }
 
-  /** A Herdr app command (`herdr-app commands`), run through herdr-core. Needs Herdr's window open. */
-  async app<T = Record<string, string>>(command: string, args: Record<string, unknown>): Promise<T> {
-    const res = await this.call<{ code: number; stdout?: string; stderr?: string }>('machine.exec', {
-      argv: ['herdr-app', 'do', command, JSON.stringify(args)],
-      timeout: 20
-    });
-    const out = text(Uint8Array.from(atob(res.stdout ?? ''), (c) => c.charCodeAt(0))).trim();
-    const err = text(Uint8Array.from(atob(res.stderr ?? ''), (c) => c.charCodeAt(0))).trim();
-    if (res.code !== 0) {
-      if (err.includes('no Herdr window')) throw new Error('open Herdr to change its spaces and tabs');
-      throw new Error(out || err || `herdr-app ${command} failed`);
-    }
-    try {
-      return (out ? JSON.parse(out) : {}) as T;
-    } catch {
-      return {} as T;
-    }
-  }
-
-  async snapshot(): Promise<Snapshot> {
-    const [doc, list] = await Promise.all([
-      this.call<{ value: Parameters<typeof buildSnapshot>[0] }>('doc.get', { name: 'herdr-app' }),
-      this.call<{ terminals: HcTerminal[] }>('terminal.list')
-    ]);
-    return buildSnapshot(doc.value, list.terminals);
-  }
-
-  async createWorkspace(folder: string, label: string): Promise<{ workspace: { workspace_id: string } }> {
-    const res = await this.app('space.new', { folder, name: label, focus: false });
-    return { workspace: { workspace_id: res.space } };
-  }
-
-  /** A tab in [workspaceId] running [argv] (the shell when absent) in [folder]. */
-  async createTab(workspaceId: string, name: string, folder: string, argv?: string[]): Promise<{ tab_id: string; pane_id: string }> {
-    const res = await this.app('tab.new', { space: workspaceId, name, folder, focus: false, ...(argv ? { argv } : {}) });
-    return { tab_id: res.tab, pane_id: res.terminal };
-  }
-
-  async focusTab(tabId: string): Promise<void> {
-    await this.app('tab.select', { id: tabId });
-  }
-
-  async focusWorkspace(workspaceId: string): Promise<void> {
-    await this.app('space.select', { id: workspaceId });
-  }
-
-  async closeTab(tabId: string): Promise<void> {
-    await this.app('tab.close', { id: tabId, confirmed: true });
-  }
-
-  async renameTab(tabId: string, name: string): Promise<void> {
-    await this.app('tab.rename', { id: tabId, name });
+  /** [vault]'s tabs: the terminals labelled with it. */
+  async tabs(vault: string): Promise<Conversation[]> {
+    const list = await this.call<{ terminals: HcTerminal[] }>('terminal.list', { labels: { [VAULT_LABEL]: vault } });
+    return conversationsOf(list.terminals);
   }
 
   /**
-   * Calls [onChange] on every change to herdr-core's terminals or Herdr's layout; resubscribes after a
-   * drop, backing off up to a minute. Returns the unsubscribe.
+   * A new tab for [vault]: a shell in [folder], kept by herdr-core when Obsidian closes, gone once it
+   * exits. Returns the terminal's address.
    */
-  subscribe(onChange: () => void): () => void {
+  async createTab(vault: string, name: string, folder: string, display: Record<string, string | undefined>): Promise<string> {
+    const t = await this.call<{ address: string }>('terminal.run', {
+      cwd: folder,
+      labels: { [VAULT_LABEL]: vault, [NAME_LABEL]: name },
+      keep: true,
+      rm: true,
+      no_parent: true,
+      display
+    });
+    return t.address;
+  }
+
+  /** Types [line] and Enter into a tab once it is quiet, as a person would. */
+  async typeLine(tabId: string, line: string): Promise<void> {
+    await this.call('terminal.send', { terminal: tabId, text: line });
+  }
+
+  async renameTab(tabId: string, name: string): Promise<void> {
+    await this.call('terminal.label', { terminal: tabId, labels: { [NAME_LABEL]: name } });
+  }
+
+  /** Ends the tab's program; herdr-core then removes the terminal, sometimes before answering. */
+  async closeTab(tabId: string): Promise<void> {
+    try {
+      await this.call('terminal.kill', { terminal: tabId });
+    } catch (e) {
+      if ((e as { kind?: string }).kind !== 'not_found') throw e;
+    }
+  }
+
+  /**
+   * Calls [onChange] on every change to [vault]'s terminals; resubscribes after a drop, backing off up
+   * to a minute. Returns the unsubscribe.
+   */
+  subscribe(vault: string, onChange: () => void): () => void {
     let stopped = false;
     let channel: number | null = null;
     let timer = 0;
@@ -331,7 +281,7 @@ export class HerdrClient {
     };
     const start = async () => {
       try {
-        const res = await this.call<{ channel: number }>('events.subscribe');
+        const res = await this.call<{ channel: number }>('events.subscribe', { labels: { [VAULT_LABEL]: vault } });
         if (stopped) return this.forget(res.channel);
         channel = res.channel;
         delay = 1000;
