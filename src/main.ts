@@ -13,6 +13,7 @@ export interface HerdrSettings {
   themeMode: 'auto' | 'dark' | 'light';
   fontSize: number;
   sendToAgentMenu: boolean;
+  completionSound: boolean;
   tabOrder?: string[];
   agentSkillOffered: boolean;
 }
@@ -21,6 +22,7 @@ const DEFAULT_SETTINGS: HerdrSettings = {
   themeMode: 'auto', // Follow Obsidian theme
   fontSize: 16,
   sendToAgentMenu: true,
+  completionSound: true,
   tabOrder: [],
   agentSkillOffered: false
 };
@@ -50,6 +52,7 @@ export default class HerdrPlugin extends Plugin {
   private renderedKey = '';
   private convByTab = new Map<string, Conversation>();
   private currentActiveTabId?: string;
+  private audioCtx: AudioContext | null = null;
 
   public createTerminalStream(paneId: string, callbacks: TerminalStreamCallbacks, display?: Display) {
     return new TerminalStream(this.client, paneId, callbacks, display);
@@ -205,6 +208,8 @@ export default class HerdrPlugin extends Plugin {
 
   onunload() {
     this.disconnect();
+    void this.audioCtx?.close();
+    this.audioCtx = null;
   }
 
   /** Connects to herdr-core: the vault's tabs again on every change it reports, so nothing polls. */
@@ -386,13 +391,48 @@ export default class HerdrPlugin extends Plugin {
   }
 
   private applyTabs(convs: Conversation[]) {
+    const finished = convs.some((c) => {
+      const prev = this.convByTab.get(c.tab_id);
+      if (!prev || prev.status === c.status) return false;
+      if (prev.status === 'working') return c.status === 'done' || c.status === 'idle' || c.status === 'blocked';
+      return c.status === 'done' || c.status === 'blocked';
+    });
     this.convByTab = new Map(convs.map((c) => [c.tab_id, c]));
+    if (finished) this.playCompletionSound();
 
     // Re-rendering unchanged tabs would cost battery, and break a drag or double-click in progress.
     const key = JSON.stringify(convs);
     if (key !== this.renderedKey) {
       this.renderedKey = key;
       this.getTerminalView()?.renderTabs();
+    }
+  }
+
+  private playCompletionSound() {
+    if (!this.settings.completionSound || typeof AudioContext === 'undefined') return;
+    try {
+      const ctx = (this.audioCtx ??= new AudioContext());
+      if (ctx.state === 'suspended') void ctx.resume();
+      const now = ctx.currentTime;
+      const notes: [number, number, number][] = [
+        [659.25, now, 0.18],
+        [880, now + 0.09, 0.26]
+      ];
+      for (const [freq, start, decay] of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.linearRampToValueAtTime(0.15, start + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + decay);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + decay + 0.01);
+      }
+    } catch {
+      /* audio unavailable */
     }
   }
 
@@ -584,6 +624,14 @@ export class HerdrSettingTab extends PluginSettingTab {
         desc: "Add 'Send to agent' to editor and file context menus to insert references into the terminal.",
         control: {
           key: 'sendToAgentMenu',
+          type: 'toggle',
+        },
+      },
+      {
+        name: 'Completion sound',
+        desc: 'Play a chime when an agent finishes or needs attention.',
+        control: {
+          key: 'completionSound',
           type: 'toggle',
         },
       },

@@ -45,7 +45,7 @@ describe('settings', () => {
   it('loads defaults merged with saved data', async () => {
     plugin.loadData = async () => ({ fontSize: 18 });
     await plugin.loadSettings();
-    expect(plugin.settings).toEqual({ fontSize: 18, themeMode: 'auto', sendToAgentMenu: true, tabOrder: [], agentSkillOffered: false });
+    expect(plugin.settings).toEqual({ fontSize: 18, themeMode: 'auto', sendToAgentMenu: true, completionSound: true, tabOrder: [], agentSkillOffered: false });
   });
 
   it('controls the "Send to agent" context menu item via sendToAgentMenu setting', () => {
@@ -237,5 +237,73 @@ describe('agent skill', () => {
     const skill = readFileSync(join(vault, '.claude/skills/herdr-open/SKILL.md'), 'utf8');
     expect(skill).toContain('name: herdr-open');
     expect(skill).toContain('obsidian://open?path=');
+  });
+});
+
+describe('completion sound', () => {
+  it('plays when an agent finishes or becomes blocked, but not on initial load or non-completion transitions', () => {
+    const play = vi.spyOn(plugin, 'playCompletionSound').mockImplementation(() => {});
+
+    // Initial load: should not play even if already done or blocked
+    plugin.applyTabs([conv(1, 'done'), conv(2, 'blocked')]);
+    expect(play).not.toHaveBeenCalled();
+
+    // done -> idle, unchanged, idle -> working: should not play
+    plugin.applyTabs([conv(1, 'idle'), conv(2, 'blocked')]);
+    plugin.applyTabs([conv(1, 'working'), conv(2, 'idle')]);
+    expect(play).not.toHaveBeenCalled();
+
+    // working -> done
+    plugin.applyTabs([conv(1, 'done'), conv(2, 'idle')]);
+    expect(play).toHaveBeenCalledTimes(1);
+
+    // working -> idle
+    plugin.applyTabs([conv(1, 'working'), conv(2, 'idle')]);
+    plugin.applyTabs([conv(1, 'idle'), conv(2, 'idle')]);
+    expect(play).toHaveBeenCalledTimes(2);
+
+    // working -> blocked
+    plugin.applyTabs([conv(1, 'working'), conv(2, 'idle')]);
+    plugin.applyTabs([conv(1, 'blocked'), conv(2, 'idle')]);
+    expect(play).toHaveBeenCalledTimes(3);
+
+    // idle -> done
+    plugin.applyTabs([conv(1, 'idle'), conv(2, 'done')]);
+    expect(play).toHaveBeenCalledTimes(4);
+
+    // Two tabs finishing in the same update only play once
+    plugin.applyTabs([conv(1, 'working'), conv(2, 'working')]);
+    plugin.applyTabs([conv(1, 'done'), conv(2, 'blocked')]);
+    expect(play).toHaveBeenCalledTimes(5);
+  });
+
+  it('respects the completionSound setting', () => {
+    const orig = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const osc = { type: '', frequency: { setValueAtTime: vi.fn() }, connect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+    const gain = { gain: { setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() }, connect: vi.fn() };
+    const ctx = {
+      state: 'suspended',
+      currentTime: 0,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      createOscillator: vi.fn(() => osc),
+      createGain: vi.fn(() => gain)
+    };
+    const AudioContextMock = vi.fn(() => ctx);
+    (globalThis as { AudioContext?: unknown }).AudioContext = AudioContextMock;
+    try {
+      plugin.settings.completionSound = false;
+      plugin.playCompletionSound();
+      expect(AudioContextMock).not.toHaveBeenCalled();
+
+      plugin.settings.completionSound = true;
+      plugin.playCompletionSound();
+      expect(AudioContextMock).toHaveBeenCalledTimes(1);
+      expect(ctx.resume).toHaveBeenCalledTimes(1);
+      expect(ctx.createOscillator).toHaveBeenCalledTimes(2);
+    } finally {
+      (globalThis as { AudioContext?: unknown }).AudioContext = orig;
+    }
   });
 });
