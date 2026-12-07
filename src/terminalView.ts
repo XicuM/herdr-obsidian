@@ -641,17 +641,25 @@ export class HerdrTerminalView extends ItemView {
 
       const innerEl = tabEl.createDiv({ cls: 'herdr-tab-inner' });
 
-      // Status dot (color + shape + text alternative for colorblind users). An agent with a logo, as in
-      // herdr-mobile, shows it inside the status ring instead.
+      // Agent logo (or terminal icon for shells) with a spinning ring while working and a corner badge when done/blocked/monitoring.
       const agent = (c.agent || '').toLowerCase();
       const logo = AGENT_LOGOS.find((l) => l.names.some((n) => agent.includes(n)));
-      const dotWrap = innerEl.createDiv({ cls: 'herdr-tab-status' });
-      const dot = dotWrap.createSpan({ cls: `herdr-status-dot status-${c.status}${logo ? ' has-logo' : ''}` });
-      dot.setAttribute('role', 'img');
-      dot.setAttribute('aria-label', `Status: ${c.status}`);
+      const statusEl = innerEl.createDiv({ cls: `herdr-tab-status status-${c.status}` });
+      statusEl.setAttribute('role', 'img');
+      statusEl.setAttribute('aria-label', `Status: ${c.status}`);
+      const iconEl = statusEl.createSpan({ cls: 'herdr-tab-icon' });
       if (logo) {
-        dot.appendChild(new DOMParser().parseFromString(logo.svg, 'image/svg+xml').documentElement);
-        if (logo.tint) dot.style.color = logo.tint;
+        iconEl.appendChild(new DOMParser().parseFromString(logo.svg, 'image/svg+xml').documentElement);
+        if (logo.tint) iconEl.style.color = logo.tint;
+      } else {
+        setIcon(iconEl, 'terminal');
+      }
+      if (c.status === 'working') {
+        statusEl.createSpan({ cls: 'herdr-status-spinner' }).setAttribute('aria-hidden', 'true');
+      } else if (c.status === 'monitoring') {
+        statusEl.createSpan({ cls: 'herdr-status-ring status-monitoring' }).setAttribute('aria-hidden', 'true');
+      } else if (c.status === 'done' || c.status === 'blocked') {
+        statusEl.createSpan({ cls: `herdr-status-badge status-${c.status}` }).setAttribute('aria-hidden', 'true');
       }
 
       // Tab label
@@ -671,6 +679,7 @@ export class HerdrTerminalView extends ItemView {
       tabEl.setAttribute('role', 'tab');
       tabEl.setAttribute('aria-selected', isActive ? 'true' : 'false');
       tabEl.setAttribute('aria-label', `${c.label}, ${c.status}${isActive ? ', active' : ''}`);
+      tabEl.setAttribute('title', c.label);
       tabEl.setAttribute('tabindex', '0');
 
       // Keyboard activation (Enter/Space) and Arrow navigation for a11y

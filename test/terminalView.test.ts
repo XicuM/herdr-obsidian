@@ -319,6 +319,33 @@ describe('renderTabs', () => {
     expect(tabEl.classList.contains('drop-target-right')).toBe(false);
   });
 
+  it('renders icon + spinner for working and corner badges for done, blocked, and monitoring, with hover title', () => {
+    plugin.getConversations = () => [
+      { tab_id: 't1', pane_id: 't1', label: 'Fix auth bug', agent: 'claude', status: 'working' },
+      { tab_id: 't2', pane_id: 't2', label: 'Done task', agent: 'codex', status: 'done' },
+      { tab_id: 't3', pane_id: 't3', label: 'Needs input', agent: null, status: 'blocked' },
+      { tab_id: 't4', pane_id: 't4', label: 'Watching server', agent: 'gemini', status: 'monitoring' },
+      { tab_id: 't5', pane_id: 't5', label: 'Idle shell', agent: null, status: 'idle' }
+    ];
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    view.tabBarEl = createMockEl();
+    view.renderTabs();
+
+    const tabs = view.tabBarEl.querySelectorAll('.herdr-tab-item');
+    expect(tabs[0].getAttribute('title')).toBe('Fix auth bug');
+    expect(tabs[0].querySelector('.herdr-tab-icon svg')).toBeTruthy();
+    expect(tabs[0].querySelector('.herdr-status-spinner')).toBeTruthy();
+    expect(tabs[0].querySelector('.herdr-status-badge')).toBeNull();
+
+    expect(tabs[1].querySelector('.herdr-status-badge.status-done')).toBeTruthy();
+    expect(tabs[2].querySelector('.herdr-status-badge.status-blocked')).toBeTruthy();
+    expect(tabs[3].querySelector('.herdr-status-ring.status-monitoring')).toBeTruthy();
+    expect(tabs[3].querySelector('.herdr-status-badge')).toBeNull();
+    expect(tabs[4].querySelector('.herdr-status-spinner')).toBeNull();
+    expect(tabs[4].querySelector('.herdr-status-ring')).toBeNull();
+    expect(tabs[4].querySelector('.herdr-status-badge')).toBeNull();
+  });
+
   it('marks tabs seen when switching to them and re-renders if already active', () => {
     const conv = { tab_id: 't2', pane_id: 't2', label: 'Done task', agent: 'claude', status: 'done', turn: 3, seen: 2 };
     plugin.markTabSeen = vi.fn(() => true);

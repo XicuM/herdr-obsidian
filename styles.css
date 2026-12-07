@@ -545,79 +545,87 @@
   opacity: 0;
 }
 
-/* Status icon wrapper */
+/* Status icon wrapper: 20x20 slot with 14px agent/terminal icon + spinner or corner badge */
 .herdr-tab-status {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+  width: 20px;
+  height: 20px;
   flex-shrink: 0;
 }
 
-/* Status dots: color + border-style redundancy so state isn't color-only.
-   blocked = solid + glow ring, working = pulsing, done = solid,
-   idle = hollow, unknown = dashed hollow. */
-.herdr-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
-  box-sizing: border-box;
-}
-
-.herdr-status-dot.status-blocked {
-  background-color: var(--color-red, var(--text-error, #f38ba8));
-  border: 1.5px solid var(--color-red, var(--text-error, #f38ba8));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-red, var(--text-error, #f38ba8)) 25%, transparent);
-}
-
-.herdr-status-dot.status-working {
-  background-color: var(--color-yellow, var(--text-warning, #f9e2af));
-  border: 1.5px solid var(--color-yellow, var(--text-warning, #f9e2af));
-  animation: herdr-pulse 1.8s infinite;
-}
-
-.herdr-status-dot.status-done {
-  background-color: var(--color-green, var(--text-success, #a6e3a1));
-  border: 1.5px solid var(--color-green, var(--text-success, #a6e3a1));
-}
-
-.herdr-status-dot.status-idle {
-  background-color: transparent;
-  border: 1.5px solid var(--color-base-50, var(--text-muted, #6c7086));
-}
-
-.herdr-status-dot.status-unknown {
-  background-color: transparent;
-  border: 1.5px dashed var(--color-base-50, var(--text-muted, #6c7086));
-}
-
-/* With an agent logo the dot becomes a hollow ring around it (as in herdr-mobile); the status keeps its border colour. */
-.herdr-status-dot.has-logo {
+.herdr-tab-icon {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  background-color: transparent;
-  border-width: 2px;
+  width: 14px;
+  height: 14px;
   color: var(--tab-text-color, var(--text-muted));
 }
 
-.herdr-status-dot.has-logo svg {
-  width: 10px;
-  height: 10px;
+.herdr-tab-item.is-active .herdr-tab-icon {
+  color: var(--tab-text-color-active, var(--text-normal));
 }
 
-@keyframes herdr-pulse {
-  0% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.85); }
-  100% { opacity: 1; transform: scale(1); }
+.herdr-tab-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.herdr-status-spinner {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--color-yellow, var(--text-warning, #f9e2af)) 25%, transparent);
+  border-top-color: var(--color-yellow, var(--text-warning, #f9e2af));
+  box-sizing: border-box;
+  animation: herdr-spin 0.9s linear infinite;
+  pointer-events: none;
+}
+
+.herdr-status-badge {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--tab-container-background, var(--background-secondary));
+  box-sizing: content-box;
+  pointer-events: none;
+}
+
+.herdr-tab-item.is-active .herdr-status-badge {
+  border-color: var(--herdr-tab-bg, var(--background-primary));
+}
+
+.herdr-status-badge.status-blocked {
+  background-color: var(--color-red, var(--text-error, #f38ba8));
+}
+
+.herdr-status-badge.status-done {
+  background-color: var(--color-green, var(--text-success, #a6e3a1));
+}
+
+.herdr-status-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-cyan, #89dceb);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+@keyframes herdr-spin {
+  to { transform: rotate(360deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .herdr-status-dot.status-working {
+  .herdr-status-spinner {
     animation: none;
+    border-color: var(--color-yellow, var(--text-warning, #f9e2af));
   }
 }
 
