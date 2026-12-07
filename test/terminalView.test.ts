@@ -318,6 +318,41 @@ describe('renderTabs', () => {
     expect(tabEl.classList.contains('drop-target-left')).toBe(false);
     expect(tabEl.classList.contains('drop-target-right')).toBe(false);
   });
+
+  it('marks tabs seen when switching to them and re-renders if already active', () => {
+    const conv = { tab_id: 't2', pane_id: 't2', label: 'Done task', agent: 'claude', status: 'done', turn: 3, seen: 2 };
+    plugin.markTabSeen = vi.fn(() => true);
+    view.renderTabs = vi.fn();
+    view.updateDetectedBackground = vi.fn();
+    view.attachToPane = vi.fn();
+
+    view.switchToTab(conv);
+    expect(plugin.markTabSeen).toHaveBeenCalledWith(conv);
+    expect(view.renderTabs).toHaveBeenCalledTimes(1);
+
+    view.currentTabId = 't2';
+    view.currentPaneId = 't2';
+    view.stream = { isRunning: true };
+    view.streamErrored = false;
+    view.renderTabs.mockClear();
+
+    view.switchToTab(conv);
+    expect(plugin.markTabSeen).toHaveBeenCalledTimes(2);
+    expect(view.renderTabs).toHaveBeenCalledTimes(1);
+    expect(view.attachToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks active tab seen and re-renders when interacting with the terminal', () => {
+    const conv = { tab_id: 't1', pane_id: 't1', label: 'claude', agent: 'claude', status: 'done', turn: 2, seen: 1 };
+    plugin.getConversations = () => [conv];
+    plugin.markTabSeen = vi.fn(() => true);
+    view.currentTabId = 't1';
+    view.renderTabs = vi.fn();
+
+    view.markActiveTabSeen();
+    expect(plugin.markTabSeen).toHaveBeenCalledWith(conv);
+    expect(view.renderTabs).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('getStatusBarOverlap', () => {

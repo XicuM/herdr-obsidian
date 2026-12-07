@@ -8,14 +8,17 @@ export interface Conversation {
   status: AgentStatus;
   label: string;
   running: boolean;
+  turn?: number;
+  seen?: number;
 }
 
 export const STATUS_PRIORITY: Record<string, number> = {
   blocked: 0,
   working: 1,
-  done: 2,
-  idle: 3,
-  unknown: 4
+  monitoring: 2,
+  done: 3,
+  idle: 4,
+  unknown: 5
 };
 
 export function compareConversationsByStatus(a: Conversation, b: Conversation): number {

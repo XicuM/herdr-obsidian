@@ -71,12 +71,16 @@ beforeEach(() => {
 });
 
 describe('statusOf', () => {
-  it("is herdr-core's state, with error as blocked and an unseen finished turn as done", () => {
+  it("is herdr-core's state, with error as blocked, background work as monitoring, and an unseen finished turn as done", () => {
     expect(statusOf({ address: 't1' })).toBe('unknown');
     expect(statusOf({ address: 't1', status: { state: 'working' } })).toBe('working');
     expect(statusOf({ address: 't1', status: { state: 'error' } })).toBe('blocked');
+    expect(statusOf({ address: 't1', status: { state: 'idle' }, records: { bg: { state: 'working' } } })).toBe('monitoring');
+    expect(statusOf({ address: 't1', status: { state: 'working', msg: '1 shell still running' } })).toBe('monitoring');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '2' } })).toBe('done');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '3' } })).toBe('idle');
+    expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 1 })).toBe('done');
+    expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 0 })).toBe('idle');
   });
 });
 
@@ -92,6 +96,23 @@ describe('conversationsOf', () => {
       { tab_id: 't1', pane_id: 't1', agent: 'pi', status: 'idle', label: 'pi', running: true },
       { tab_id: 't2', pane_id: 't2', agent: null, status: 'unknown', label: 'shell', running: true },
       { tab_id: 't3', pane_id: 't3', agent: 'claude', status: 'working', label: 'notes', running: true }
+    ]);
+  });
+
+  it('uses cleaned terminal titles when no custom tab name was given, and tracks turn/seen', () => {
+    const convs = conversationsOf([
+      { address: 't1', created_ms: 1, labels: { 'obsidian.tab': 'claude' }, status: { app: 'claude', state: 'idle' }, title: 'Claude Code', turn: 2, labels2: {} } as any,
+      { address: 't2', created_ms: 2, labels: { 'obsidian.tab': 'opencode' }, status: { app: 'opencode', state: 'working' }, title: 'OC | Refactor parser' },
+      { address: 't3', created_ms: 3, labels: { 'obsidian.tab': 'grok' }, status: { app: 'grok', state: 'idle' }, title: 'Fix tests - grok', cwd: '/home/u/vault' },
+      { address: 't4', created_ms: 4, labels: { 'obsidian.tab': 'codex', 'herdr.seen': '4' }, status: { app: 'codex', state: 'idle' }, title: 'vault', cwd: '/home/u/vault', turn: 5 },
+      { address: 't5', created_ms: 5, labels: { 'obsidian.tab': 'custom' }, status: { app: 'claude', state: 'idle' }, title: 'Ignored title' }
+    ]);
+    expect(convs.map((c) => ({ id: c.tab_id, label: c.label, status: c.status, turn: c.turn, seen: c.seen }))).toEqual([
+      { id: 't1', label: 'claude', status: 'done', turn: 2, seen: undefined },
+      { id: 't2', label: 'Refactor parser', status: 'working', turn: undefined, seen: undefined },
+      { id: 't3', label: 'Fix tests', status: 'idle', turn: undefined, seen: undefined },
+      { id: 't4', label: 'codex', status: 'done', turn: 5, seen: 4 },
+      { id: 't5', label: 'custom', status: 'idle', turn: undefined, seen: undefined }
     ]);
   });
 });
@@ -138,21 +159,23 @@ describe('HerdrClient', () => {
     await tick();
     expect(core.calls().at(-1)).toMatchObject({
       method: 'terminal.run',
-      params: { cwd: '/v', labels: { 'obsidian.vault': '/v', 'obsidian.tab': 'claude' }, keep: true, rm: true, no_parent: true, display: { bg: '#ffffff' } }
+      params: { cwd: '/v', labels: { 'obsidian.vault': '/v', 'obsidian.tab': 'claude', 'herdr.seen': '0' }, keep: true, rm: true, no_parent: true, display: { bg: '#ffffff' } }
     });
     core.out(reply(3, { address: 't10' }));
     expect(await created).toBe('t10');
   });
 
-  it('types lines, renames and closes tabs through herdr-core', async () => {
+  it('types lines, renames, marks seen, and closes tabs through herdr-core', async () => {
     const { client, core } = await connected();
     void client.typeLine('t10', 'claude');
     void client.renameTab('t10', 'review');
+    void client.markSeen('t10', 7);
     void client.closeTab('t10');
     await tick();
     expect(core.calls().slice(1).map((c) => [c.method, c.params])).toEqual([
       ['terminal.send', { terminal: 't10', text: 'claude' }],
       ['terminal.label', { terminal: 't10', labels: { 'obsidian.tab': 'review' } }],
+      ['terminal.label', { terminal: 't10', labels: { 'herdr.seen': '7' } }],
       ['terminal.kill', { terminal: 't10' }]
     ]);
   });

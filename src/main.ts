@@ -461,6 +461,17 @@ export default class HerdrPlugin extends Plugin {
     setting.openTabById(this.manifest.id);
   }
 
+  public markTabSeen(conv: Conversation): boolean {
+    if (typeof conv.turn !== 'number' || conv.seen === conv.turn) return false;
+    const stored = this.convByTab.get(conv.tab_id);
+    if (stored) {
+      stored.seen = conv.turn;
+      if (stored.status === 'done') stored.status = 'idle';
+    }
+    void this.client.markSeen(conv.tab_id, conv.turn).catch(() => {});
+    return true;
+  }
+
   public async activateConversation(conv: Conversation) {
     this.currentActiveTabId = conv.tab_id;
     await this.activateTerminalView();

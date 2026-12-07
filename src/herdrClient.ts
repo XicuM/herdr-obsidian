@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import type { Conversation } from './resolver';
 
-export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+export type AgentStatus = 'idle' | 'working' | 'blocked' | 'monitoring' | 'done' | 'unknown';
 
 export const HARNESS_KINDS = [
   'agy',
@@ -45,24 +45,43 @@ interface HcTerminal {
   address: string;
   state?: string;
   created_ms?: number;
+  title?: string;
+  cwd?: string;
   foreground?: { name?: string } | null;
-  status?: { app?: string; state?: string } | null;
+  status?: { app?: string; state?: string; msg?: string } | null;
+  records?: Record<string, { state?: string }>;
   labels?: Record<string, string>;
   turn?: number;
 }
 
-/** A terminal's status as Herdr shows it: `error` needs you, and a turn not yet viewed is `done`. */
+/** A terminal's status as Herdr shows it: `error` needs you, a background record keeps it `monitoring`, and an unseen turn is `done`. */
 export function statusOf(t: HcTerminal): AgentStatus {
   const state = t.status?.state;
-  if (state === 'idle' && typeof t.turn === 'number') {
-    const seen = Number(t.labels?.['herdr.seen']);
-    if (!Number.isNaN(seen) && t.turn > seen) return 'done';
+  const records = Object.values(t.records ?? {});
+  if ((state === 'idle' || state === 'done') && records.some((r) => r?.state === 'working')) {
+    return 'monitoring';
+  }
+  if (state === 'working' && (t.status?.msg ?? '').toLowerCase().includes('still running')) {
+    return 'monitoring';
+  }
+  if ((state === 'idle' || state === 'done') && typeof t.turn === 'number') {
+    const seenRaw = t.labels?.['herdr.seen'];
+    const seen = seenRaw !== undefined ? Number(seenRaw) : 0;
+    if (!Number.isNaN(seen)) return t.turn > seen ? 'done' : 'idle';
   }
   if (!state) return 'unknown';
   return state === 'error' ? 'blocked' : (state as AgentStatus);
 }
 
-/** A vault's tabs from its terminals: live ones, oldest first, named by their label; a plain shell tab running an agent by the agent. */
+/** Strips agent-added title prefixes/suffixes and ignores generic placeholder titles. */
+export function cleanTitle(raw?: string, cwd?: string): string {
+  const title = (raw ?? '').trim().replace(/^OC \| /, '').replace(/ - grok$/, '');
+  const folder = cwd ? cwd.replace(/\/+$/, '').split('/').pop() ?? '' : '';
+  if (!title || title === 'Claude Code' || (folder && title === folder)) return '';
+  return title;
+}
+
+/** A vault's tabs from its terminals: live ones, oldest first, named by custom label, terminal title, or agent. */
 export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
   return terminals
     .filter((t) => t.state !== 'finished')
@@ -70,13 +89,20 @@ export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
     .map((t) => {
       const app = t.status ? t.status.app || t.foreground?.name || '' : '';
       const agent = app.split('-')[0] || null;
+      const rawName = t.labels?.[NAME_LABEL];
+      const customLabel = rawName && rawName !== 'shell' && rawName !== agent ? rawName : '';
+      const label = customLabel || cleanTitle(t.title, t.cwd) || agent || 'shell';
+      const seenRaw = t.labels?.['herdr.seen'];
+      const seen = seenRaw !== undefined ? Number(seenRaw) : NaN;
       return {
         tab_id: t.address,
         pane_id: t.address,
         agent,
         status: statusOf(t),
-        label: (t.labels?.[NAME_LABEL] !== 'shell' && t.labels?.[NAME_LABEL]) || agent || 'shell',
-        running: true
+        label,
+        running: true,
+        ...(typeof t.turn === 'number' ? { turn: t.turn } : {}),
+        ...(!Number.isNaN(seen) ? { seen } : {})
       };
     });
 }
@@ -236,7 +262,7 @@ export class HerdrClient {
   async createTab(vault: string, name: string, folder: string, display: Record<string, string | undefined>): Promise<string> {
     const t = await this.call<{ address: string }>('terminal.run', {
       cwd: folder,
-      labels: { [VAULT_LABEL]: vault, [NAME_LABEL]: name },
+      labels: { [VAULT_LABEL]: vault, [NAME_LABEL]: name, 'herdr.seen': '0' },
       keep: true,
       rm: true,
       no_parent: true,
@@ -252,6 +278,10 @@ export class HerdrClient {
 
   async renameTab(tabId: string, name: string): Promise<void> {
     await this.call('terminal.label', { terminal: tabId, labels: { [NAME_LABEL]: name } });
+  }
+
+  async markSeen(tabId: string, turn: number): Promise<void> {
+    await this.call('terminal.label', { terminal: tabId, labels: { 'herdr.seen': String(turn) } });
   }
 
   /** Ends the tab's program; herdr-core then removes the terminal, sometimes before answering. */

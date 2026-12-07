@@ -401,11 +401,16 @@ export class HerdrTerminalView extends ItemView {
       }
     });
 
+    this.terminalContainerEl.addEventListener('mousedown', () => {
+      this.markActiveTabSeen();
+    });
+
     trackPhysicalModifiers();
 
     this.terminal.attachCustomKeyEventHandler((event: KeyboardEvent) => this.handleCustomKeyEvent(event));
 
     this.terminal.onData((data) => {
+      this.markActiveTabSeen();
       this.stream?.sendInput(data);
     });
 
@@ -613,6 +618,7 @@ export class HerdrTerminalView extends ItemView {
     if (this.currentTabId !== SKILL_OFFER_TAB && convs.length > 0 && (!this.currentTabId || !convs.some((c) => c.tab_id === this.currentTabId))) {
       this.currentTabId = convs[0].tab_id;
       this.currentPaneId = convs[0].pane_id;
+      this.plugin.markTabSeen?.(convs[0]);
       this.attachToPane(convs[0].pane_id);
     }
 
@@ -804,10 +810,22 @@ export class HerdrTerminalView extends ItemView {
     });
   }
 
+  private markActiveTabSeen() {
+    if (!this.currentTabId) return;
+    const conv = this.plugin.getConversations().find((c) => c.tab_id === this.currentTabId);
+    if (conv && this.plugin.markTabSeen?.(conv)) {
+      this.renderTabs();
+    }
+  }
+
   public switchToTab(conv: Conversation) {
+    const marked = this.plugin.markTabSeen?.(conv) ?? false;
     const streamAlive = !!this.stream?.isRunning && !this.streamErrored;
     const isSameTab = this.currentTabId === conv.tab_id && this.currentPaneId === conv.pane_id;
-    if (isSameTab && streamAlive) return;
+    if (isSameTab && streamAlive) {
+      if (marked) this.renderTabs();
+      return;
+    }
     // Same tab but stream dead/errored: force re-attach.
     this.currentTabId = conv.tab_id;
     this.currentPaneId = conv.pane_id;
