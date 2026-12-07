@@ -633,7 +633,8 @@ export class HerdrTerminalView extends ItemView {
         }
       }, { passive: false });
 
-      for (const c of convs) {
+      for (let idx = 0; idx < convs.length; idx++) {
+      const c = convs[idx];
       const isActive = c.tab_id === this.currentTabId;
       const tabEl = listEl.createDiv({
         cls: `herdr-tab-item ${isActive ? 'is-active' : ''}`
@@ -785,6 +786,24 @@ export class HerdrTerminalView extends ItemView {
               this.plugin.promptRename(c);
             });
         });
+        if (idx > 0) {
+          menu.addItem((item) => {
+            item.setTitle('Move left')
+              .setIcon('arrow-left')
+              .onClick(() => {
+                void this.plugin.reorderTab(c.tab_id, convs[idx - 1].tab_id, true);
+              });
+          });
+        }
+        if (idx < convs.length - 1) {
+          menu.addItem((item) => {
+            item.setTitle('Move right')
+              .setIcon('arrow-right')
+              .onClick(() => {
+                void this.plugin.reorderTab(c.tab_id, convs[idx + 1].tab_id, false);
+              });
+          });
+        }
         menu.addItem((item) => {
           item.setTitle('Close tab')
             .setIcon('trash')
@@ -814,8 +833,36 @@ export class HerdrTerminalView extends ItemView {
     addTabBtn.setAttribute('role', 'button');
     addTabBtn.setAttribute('aria-label', 'New terminal tab');
     setIcon(addTabBtn, 'plus');
-    addTabBtn.addEventListener('click', () => {
-      void this.plugin.newShellTab();
+    addTabBtn.addEventListener('click', (e) => {
+      const agents = this.plugin.getInstalledAgents?.() ?? [];
+      if (agents.length === 0) {
+        void this.plugin.newShellTab();
+        return;
+      }
+      const menu = new Menu();
+      menu.addItem((item) => {
+        item.setTitle('Terminal')
+          .setIcon('terminal')
+          .onClick(() => {
+            void this.plugin.newShellTab();
+          });
+      });
+      menu.addSeparator();
+      for (const kind of agents) {
+        menu.addItem((item) => {
+          item.setTitle(kind)
+            .setIcon('bot')
+            .onClick(() => {
+              void this.plugin.startAgentConversation(kind);
+            });
+        });
+      }
+      const rect = addTabBtn.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        menu.showAtPosition({ x: rect.left, y: rect.bottom });
+      } else {
+        menu.showAtMouseEvent(e);
+      }
     });
   }
 

@@ -1,6 +1,7 @@
 import { App, Editor, MarkdownPreviewView, MarkdownView, Menu, TFile, TFolder, Plugin, PluginSettingTab, SettingDefinitionItem, Notice, FileSystemAdapter, WorkspaceLeaf } from 'obsidian';
-import { promises as fs } from 'fs';
-import { AGENT_COMMANDS, HerdrClient } from './herdrClient';
+import { constants as fsConstants, promises as fs } from 'fs';
+import { delimiter } from 'path';
+import { AGENT_COMMANDS, HARNESS_KINDS, HerdrClient } from './herdrClient';
 import { Display, TerminalStream, TerminalStreamCallbacks } from './terminalStream';
 import { Conversation } from './resolver';
 import { getTerminalTheme, hexColor } from './terminalTheme';
@@ -53,6 +54,7 @@ export default class HerdrPlugin extends Plugin {
   private convByTab = new Map<string, Conversation>();
   private currentActiveTabId?: string;
   private audioCtx: AudioContext | null = null;
+  private installedAgents: string[] = [];
 
   public createTerminalStream(paneId: string, callbacks: TerminalStreamCallbacks, display?: Display) {
     return new TerminalStream(this.client, paneId, callbacks, display);
@@ -204,6 +206,7 @@ export default class HerdrPlugin extends Plugin {
     this.addSettingTab(new HerdrSettingTab(this.app, this));
 
     this.connect();
+    void this.detectInstalledAgents();
   }
 
   onunload() {
@@ -461,6 +464,29 @@ export default class HerdrPlugin extends Plugin {
     setting.openTabById(this.manifest.id);
   }
 
+  public getInstalledAgents(): string[] {
+    return this.installedAgents;
+  }
+
+  private async detectInstalledAgents(): Promise<void> {
+    const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+    if (dirs.length === 0) return;
+    const found: string[] = [];
+    for (const kind of HARNESS_KINDS) {
+      const cmd = AGENT_COMMANDS[kind] ?? kind;
+      for (const dir of dirs) {
+        try {
+          await fs.access(`${dir}/${cmd}`, fsConstants.X_OK);
+          found.push(kind);
+          break;
+        } catch {
+          // Not in this PATH entry
+        }
+      }
+    }
+    this.installedAgents = found;
+  }
+
   public markTabSeen(conv: Conversation): boolean {
     if (typeof conv.turn !== 'number' || conv.seen === conv.turn) return false;
     const stored = this.convByTab.get(conv.tab_id);
@@ -528,7 +554,7 @@ export default class HerdrPlugin extends Plugin {
     }
   }
 
-  private async startAgentConversation(kind: string) {
+  public async startAgentConversation(kind: string) {
     try {
       // Typed into the shell, so the agent gets its setup and leaves a prompt behind.
       const id = await this.createVaultTab(kind);

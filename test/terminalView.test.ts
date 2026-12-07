@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { TFile, TFolder, notices } from 'obsidian';
+import { Menu, TFile, TFolder, notices } from 'obsidian';
 import { HerdrTerminalView } from '../src/terminalView';
 
 let plugin: any;
@@ -379,6 +379,54 @@ describe('renderTabs', () => {
     view.markActiveTabSeen();
     expect(plugin.markTabSeen).toHaveBeenCalledWith(conv);
     expect(view.renderTabs).toHaveBeenCalledTimes(1);
+  });
+
+  it('plus button opens a menu with Terminal and installed agents when available', () => {
+    Menu.last = null;
+    plugin.newShellTab = vi.fn();
+    plugin.startAgentConversation = vi.fn();
+    plugin.getInstalledAgents = () => ['claude', 'codex'];
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    view.tabBarEl = createMockEl();
+    view.renderTabs();
+
+    const plusBtn = view.tabBarEl.querySelector('.herdr-tab-actions .herdr-action-btn') as HTMLElement;
+    plusBtn.click();
+
+    expect(plugin.newShellTab).not.toHaveBeenCalled();
+    expect(Menu.last?.items.map((i) => (i.separator ? '---' : i.title))).toEqual([
+      'Terminal',
+      '---',
+      'claude',
+      'codex'
+    ]);
+    Menu.last?.items[0].click?.();
+    expect(plugin.newShellTab).toHaveBeenCalledTimes(1);
+    Menu.last?.items[2].click?.();
+    expect(plugin.startAgentConversation).toHaveBeenCalledWith('claude');
+  });
+
+  it('adds Move left and Move right items to tab context menu when applicable', () => {
+    Menu.last = null;
+    plugin.getConversations = () => [
+      { tab_id: 't1', pane_id: 't1', label: 'first', status: 'idle' },
+      { tab_id: 't2', pane_id: 't2', label: 'second', status: 'idle' }
+    ];
+    plugin.reorderTab = vi.fn();
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    view.tabBarEl = createMockEl();
+    view.renderTabs();
+
+    const tabs = view.tabBarEl.querySelectorAll('.herdr-tab-item') as NodeListOf<HTMLElement>;
+    tabs[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    expect(Menu.last?.items.map((i) => i.title)).toEqual(['Rename tab', 'Move right', 'Close tab']);
+    Menu.last?.items[1].click?.();
+    expect(plugin.reorderTab).toHaveBeenCalledWith('t1', 't2', false);
+
+    tabs[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    expect(Menu.last?.items.map((i) => i.title)).toEqual(['Rename tab', 'Move left', 'Close tab']);
+    Menu.last?.items[1].click?.();
+    expect(plugin.reorderTab).toHaveBeenCalledWith('t2', 't1', true);
   });
 });
 
