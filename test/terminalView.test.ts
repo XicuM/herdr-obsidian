@@ -240,6 +240,12 @@ function createMockEl(): any {
       target.appendChild(child);
       return child;
     };
+    target.toggle = (show: boolean) => {
+      target.style.display = show ? '' : 'none';
+    };
+    target.toggleClass = (cls: string, value: boolean) => {
+      target.classList.toggle(cls, value);
+    };
     return target;
   };
   return enhance(document.createElement('div'));
@@ -259,18 +265,16 @@ describe('renderTabs', () => {
     expect(plugin.promptNewConversation).not.toHaveBeenCalled();
   });
 
-  it('plus button is also present when conversations list is empty', () => {
-    plugin.newShellTab = vi.fn();
-    plugin.promptNewConversation = vi.fn();
+  it('hides tab bar and shows empty state when conversations list is empty', () => {
     plugin.getConversations = () => [];
     plugin.wantsSkillOffer = vi.fn(() => false);
     view.tabBarEl = createMockEl();
+    view.emptyStateEl = createMockEl();
+    view.terminalContainerEl = createMockEl();
     view.renderTabs();
-    const plusBtn = view.tabBarEl.querySelector('.herdr-tab-actions .herdr-action-btn') as HTMLElement;
-    expect(plusBtn).toBeTruthy();
-    plusBtn.click();
-    expect(plugin.newShellTab).toHaveBeenCalledTimes(1);
-    expect(plugin.promptNewConversation).not.toHaveBeenCalled();
+    expect(view.tabBarEl.style.display).toBe('none');
+    expect(view.emptyStateEl.style.display).toBe('');
+    expect(view.terminalContainerEl.classList.contains('is-empty')).toBe(true);
   });
 
   it('does not make tab draggable when only one tab exists', () => {

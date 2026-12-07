@@ -43,6 +43,7 @@ export class HerdrTerminalView extends ItemView {
   private tabBarEl!: HTMLElement;
   private terminalContainerEl!: HTMLElement;
   private skillOfferEl!: HTMLElement;
+  private emptyStateEl!: HTMLElement;
   private resizeObserver!: ResizeObserver;
   private statusBarObserved = false;
   private themeObserver!: MutationObserver;
@@ -158,6 +159,11 @@ export class HerdrTerminalView extends ItemView {
     answers.createEl('button', { cls: 'mod-cta', text: 'Yes' }).addEventListener('click', () => void this.plugin.answerSkillOffer(true));
     answers.createEl('button', { text: 'No' }).addEventListener('click', () => void this.plugin.answerSkillOffer(false));
     if (this.plugin.wantsSkillOffer()) this.currentTabId = SKILL_OFFER_TAB;
+
+    this.emptyStateEl = this.terminalContainerEl.createDiv({ cls: 'herdr-empty-state' });
+    this.emptyStateEl.createDiv({ cls: 'herdr-empty-title', text: 'No terminal tabs' });
+    const emptyNewBtn = this.emptyStateEl.createEl('button', { cls: 'herdr-empty-action', text: 'New terminal tab' });
+    emptyNewBtn.addEventListener('click', () => void this.plugin.newShellTab());
 
     this.renderTabs();
   }
@@ -585,6 +591,12 @@ export class HerdrTerminalView extends ItemView {
     if (this.currentTabId === SKILL_OFFER_TAB && !offering) this.currentTabId = null;
     this.skillOfferEl?.toggle(this.currentTabId === SKILL_OFFER_TAB);
 
+    const isEmpty = convs.length === 0 && !offering;
+    this.tabBarEl.toggle(!isEmpty);
+    this.emptyStateEl?.toggle(isEmpty);
+    this.terminalContainerEl?.toggleClass('is-empty', isEmpty);
+    if (isEmpty) return;
+
     if (offering) {
       const isActive = this.currentTabId === SKILL_OFFER_TAB;
       const tabEl = this.tabBarEl.createDiv({ cls: `herdr-tab-item ${isActive ? 'is-active' : ''}` });
@@ -604,13 +616,7 @@ export class HerdrTerminalView extends ItemView {
       this.attachToPane(convs[0].pane_id);
     }
 
-    if (convs.length === 0) {
-      const emptyWrap = this.tabBarEl.createDiv({ cls: 'herdr-tab-empty' });
-      emptyWrap.createSpan({ text: 'No terminal tabs' });
-      const newTabBtn = emptyWrap.createEl('button', { cls: 'herdr-empty-btn', text: 'New terminal tab' });
-      newTabBtn.setAttribute('aria-label', 'New terminal tab');
-      newTabBtn.addEventListener('click', () => void this.plugin.newShellTab());
-    } else {
+    if (convs.length > 0) {
       const listEl = this.tabBarEl.createDiv({ cls: 'herdr-tab-list' });
 
       // Enable horizontal scroll on mouse wheel over tab list
