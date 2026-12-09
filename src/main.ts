@@ -29,18 +29,26 @@ const DEFAULT_SETTINGS: HerdrSettings = {
 };
 
 /** Where agents look for project skills; Claude Code only reads .claude/skills, so that one links here. */
-const AGENT_SKILL_DIR = '.agents/skills/herdr-open';
-const CLAUDE_SKILL_LINK = '.claude/skills/herdr-open';
+const AGENT_SKILL_DIR = '.agents/skills/herdr-obsidian';
+const CLAUDE_SKILL_LINK = '.claude/skills/herdr-obsidian';
+/** The skill's name before 0.5; installing removes both of its paths. */
+const LEGACY_SKILL_PATHS = ['.agents/skills/herdr-open', '.claude/skills/herdr-open'];
 const AGENT_SKILL = `---
-name: herdr-open
+name: herdr-obsidian
 description: Show a note to the user in their Obsidian window, or suggest edits to their notes. Use when pointing at a note instead of pasting it, or when proposing changes to text.
 ---
 
-Run \`xdg-open "obsidian://open?path=<absolute path, URL-encoded>"\` (on macOS, \`open\` instead of \`xdg-open\`).
+To open a note, open \`obsidian://open?path=<absolute path, URL-encoded>\`:
+- Linux: \`xdg-open "<url>"\`
+- macOS: \`open "<url>"\`
+- Windows: \`powershell -NoProfile -Command "Start-Process '<url>'"\`
+
 Use it to show what you found or changed. Never use \`mv\` to rename notes: it breaks wikilinks.
 
 To suggest a change to the user's text instead of editing it, write CriticMarkup in the note: \`{++added++}\`, \`{--deleted--}\`, \`{~~old~>new~~}\`, \`{==highlighted==}\`, \`{>>comment<<}\`.
 The user accepts or rejects each one in Obsidian. Leave the surrounding text untouched.
+
+This file is written by the Herdr Obsidian plugin and replaced when the plugin updates; edits to it are lost.
 `;
 
 export default class HerdrPlugin extends Plugin {
@@ -62,7 +70,7 @@ export default class HerdrPlugin extends Plugin {
 
   async onload() {
     await this.loadSettings();
-
+    void this.refreshAgentSkill();
 
     // Register Terminal View in Obsidian UI
     this.registerView(
@@ -343,17 +351,34 @@ export default class HerdrPlugin extends Plugin {
     return null;
   }
 
-  /** Writes the agent skill into the vault, with a symlink for Claude Code. */
+  /**
+   * Writes the agent skill into the vault, with a link for Claude Code. Both paths are named after
+   * this plugin's skill, so whatever is there is replaced. On Windows the link is a junction, which
+   * needs no admin rights; Node makes its target absolute.
+   */
   public async installAgentSkill() {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) return;
+    const base = adapter.getBasePath();
+    for (const p of LEGACY_SKILL_PATHS) await fs.rm(`${base}/${p}`, { recursive: true, force: true });
     await adapter.mkdir(AGENT_SKILL_DIR);
     await adapter.write(`${AGENT_SKILL_DIR}/SKILL.md`, AGENT_SKILL);
-    const link = `${adapter.getBasePath()}/${CLAUDE_SKILL_LINK}`;
+    const link = `${base}/${CLAUDE_SKILL_LINK}`;
     await fs.mkdir(link.replace(/\/[^/]+$/, ''), { recursive: true });
     await fs.rm(link, { recursive: true, force: true });
-    await fs.symlink(`../../${AGENT_SKILL_DIR}`, link, 'dir');
+    await fs.symlink(`../../${AGENT_SKILL_DIR}`, link, 'junction');
     new Notice('Herdr: agent skill installed. Agents can now open notes here.');
+  }
+
+  /** On every load, so a plugin update rewrites a skill this vault already has, old name included. */
+  private async refreshAgentSkill() {
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter)) return;
+    const current: string | null = await adapter.read(`${AGENT_SKILL_DIR}/SKILL.md`).catch((): null => null);
+    const stale = current === null
+      ? await adapter.exists(`${LEGACY_SKILL_PATHS[0]}/SKILL.md`)
+      : current !== AGENT_SKILL || !(await adapter.exists(`${CLAUDE_SKILL_LINK}/SKILL.md`));
+    if (stale) await this.installAgentSkill();
   }
 
   /** Once per vault, the terminal view asks in a tab of its own before writing into the vault. */

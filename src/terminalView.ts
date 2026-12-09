@@ -189,7 +189,7 @@ export class HerdrTerminalView extends ItemView {
     this.skillOfferEl = this.terminalContainerEl.createDiv({ cls: 'herdr-skill-offer' });
     this.skillOfferEl.createEl('h3', { text: 'Let agents open notes?' });
     this.skillOfferEl.createEl('p', {
-      text: 'Writes the herdr-open skill into this vault, so agents can show you notes and suggest edits in Obsidian.'
+      text: 'Writes an agent skill into this vault, so agents can show you notes and suggest edits in Obsidian.'
     });
     const answers = this.skillOfferEl.createDiv({ cls: 'herdr-skill-offer-buttons' });
     answers.createEl('button', { cls: 'mod-cta', text: 'Yes' }).addEventListener('click', () => void this.plugin.answerSkillOffer(true));

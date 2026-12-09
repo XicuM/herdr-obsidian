@@ -43,7 +43,7 @@ The plugin does nothing on its own: it needs the [Herdr](https://herdr.dev) desk
 
 ### What it writes in your vault
 
-Only if you approve the one-time offer (or run **Install agent skill**) is `.agents/skills/herdr-open/SKILL.md` written, with `.claude/skills/herdr-open` linked to it for Claude Code: a short note telling agents how to ask Obsidian to open a note. The command writes it with Obsidian's adapter API because Obsidian's vault API doesn't see hidden folders.
+Only if you approve the one-time offer (or run **Install agent skill**) is `.agents/skills/herdr-obsidian/SKILL.md` written, with `.claude/skills/herdr-obsidian` linked to it for Claude Code: a short note telling agents how to ask Obsidian to open a note. The plugin owns both paths: when it updates, it rewrites the skill and replaces the link, and it removes the older `herdr-open` copy. The command writes it with Obsidian's adapter API because Obsidian's vault API doesn't see hidden folders.
 
 ## Features
 
@@ -94,7 +94,7 @@ Dragging selected text inserts it directly, and multiline text is wrapped in bra
 
 ### Agents open notes in Obsidian
 
-On first start, an **Agent skill** tab in the terminal view asks to write `.agents/skills/herdr-open/SKILL.md`, linked from `.claude/skills/herdr-open` (or run **Install agent skill**). It tells agents to show you a note by opening `obsidian://open?path=<absolute path>`, a link Obsidian handles itself, and to suggest edits in CriticMarkup, which you accept or reject in Obsidian.
+On first start, an **Agent skill** tab in the terminal view asks to write `.agents/skills/herdr-obsidian/SKILL.md`, linked from `.claude/skills/herdr-obsidian` (a junction on Windows) (or run **Install agent skill**). It tells agents to show you a note by opening `obsidian://open?path=<absolute path>`, a link Obsidian handles itself, and to suggest edits in CriticMarkup, which you accept or reject in Obsidian.
 
 ## Installation
 

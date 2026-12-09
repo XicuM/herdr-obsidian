@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { notices, FileSystemAdapter } from 'obsidian';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, existsSync, symlinkSync, readdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import HerdrPlugin from '../src/main';
@@ -225,18 +225,49 @@ describe('agent skill', () => {
     expect(plugin.installAgentSkill).not.toHaveBeenCalled();
   });
 
-  it('installs the skill in .agents, linked from .claude over an older copy', async () => {
+  const fsVault = () => {
     const vault = mkdtempSync(join(tmpdir(), 'vault-'));
-    mkdirSync(join(vault, '.claude/skills/herdr-open'), { recursive: true });
     plugin.app.vault.adapter = Object.assign(new FileSystemAdapter(vault), {
       mkdir: async (p: string) => void mkdirSync(join(vault, p), { recursive: true }),
-      write: async (p: string, data: string) => writeFileSync(join(vault, p), data)
+      write: async (p: string, data: string) => writeFileSync(join(vault, p), data),
+      read: async (p: string) => readFileSync(join(vault, p), 'utf8'),
+      exists: async (p: string) => existsSync(join(vault, p))
     });
+    return vault;
+  };
+
+  it('installs the skill in .agents, linked from .claude, replacing the old herdr-open copy', async () => {
+    const vault = fsVault();
+    mkdirSync(join(vault, '.claude/skills/herdr-obsidian'), { recursive: true });
+    mkdirSync(join(vault, '.agents/skills/herdr-open'), { recursive: true });
+    symlinkSync('../../.agents/skills/herdr-open', join(vault, '.claude/skills/herdr-open'));
     await plugin.installAgentSkill();
-    expect(readlinkSync(join(vault, '.claude/skills/herdr-open'))).toBe('../../.agents/skills/herdr-open');
-    const skill = readFileSync(join(vault, '.claude/skills/herdr-open/SKILL.md'), 'utf8');
-    expect(skill).toContain('name: herdr-open');
-    expect(skill).toContain('obsidian://open?path=');
+    expect(readlinkSync(join(vault, '.claude/skills/herdr-obsidian'))).toBe('../../.agents/skills/herdr-obsidian');
+    const skill = readFileSync(join(vault, '.claude/skills/herdr-obsidian/SKILL.md'), 'utf8');
+    expect(skill).toContain('name: herdr-obsidian');
+    expect(skill).toContain('Start-Process');
+    expect(existsSync(join(vault, '.agents/skills/herdr-open'))).toBe(false);
+    expect(readdirSync(join(vault, '.claude/skills'))).toEqual(['herdr-obsidian']);
+  });
+
+  it('on load, rewrites a stale or old-named skill and leaves vaults without one alone', async () => {
+    const install = vi.spyOn(plugin, 'installAgentSkill');
+    const vault = fsVault();
+    await plugin.refreshAgentSkill();
+    expect(install).not.toHaveBeenCalled();
+
+    mkdirSync(join(vault, '.agents/skills/herdr-open'), { recursive: true });
+    writeFileSync(join(vault, '.agents/skills/herdr-open/SKILL.md'), 'old');
+    await plugin.refreshAgentSkill();
+    expect(install).toHaveBeenCalledTimes(1);
+
+    await plugin.refreshAgentSkill();
+    expect(install).toHaveBeenCalledTimes(1);
+
+    writeFileSync(join(vault, '.agents/skills/herdr-obsidian/SKILL.md'), 'edited');
+    await plugin.refreshAgentSkill();
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(readFileSync(join(vault, '.agents/skills/herdr-obsidian/SKILL.md'), 'utf8')).toContain('name: herdr-obsidian');
   });
 });
 
