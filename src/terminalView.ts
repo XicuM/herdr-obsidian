@@ -1,5 +1,5 @@
 import { AGENT_LOGOS } from './agentLogos';
-import { App, ItemView, WorkspaceLeaf, Menu, Notice, TFile, TFolder, TAbstractFile, setIcon } from 'obsidian';
+import { App, ItemView, WorkspaceLeaf, Menu, Notice, TFile, TFolder, TAbstractFile, addIcon, setIcon } from 'obsidian';
 import { IBufferLine, ILink, Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Conversation } from './resolver';
@@ -28,6 +28,36 @@ function trackPhysicalModifiers(): void {
   }, true);
 }
 
+/**
+ * The Obsidian icon id of an agent's logo, registered on first use so a Menu can show it. addIcon draws
+ * into a 100x100 Lucide frame (no fill, stroked): the logo goes in as a nested svg that fills it.
+ */
+function agentIcon(agent: string): string | null {
+  const logo = AGENT_LOGOS.find((l) => l.names.some((n) => agent.toLowerCase().includes(n)));
+  if (!logo) return null;
+  const id = `herdr-agent-${logo.names[0]}`;
+  if (!registeredIcons.has(id)) {
+    const svg = new DOMParser().parseFromString(logo.svg, 'image/svg+xml').documentElement;
+    svg.setAttribute('width', '100');
+    svg.setAttribute('height', '100');
+    svg.setAttribute('stroke', 'none');
+    if (!svg.hasAttribute('fill')) svg.setAttribute('fill', 'currentColor');
+    if (logo.tint) svg.setAttribute('color', logo.tint);
+    addIcon(id, svg.outerHTML);
+    registeredIcons.add(id);
+  }
+  return id;
+}
+const registeredIcons = new Set<string>();
+
+/** Black or white, whichever reads better on a `#rrggbb` background (as herdr-app's tabs pick it). */
+export function inkOn(hex: string): string {
+  const lin = (v: number) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  const [r, g, b] = [1, 3, 5].map((i) => lin(parseInt(hex.slice(i, i + 2), 16)));
+  const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? '#000000' : '#ffffff';
+}
+
 /** The local tab asking to install the agent skill; herdr knows nothing of it. */
 const SKILL_OFFER_TAB = 'herdr-obsidian:skill-offer';
 
@@ -45,6 +75,9 @@ export class HerdrTerminalView extends ItemView {
   private skillOfferEl!: HTMLElement;
   private emptyStateEl!: HTMLElement;
   private resizeObserver!: ResizeObserver;
+  private tabBarObserver!: ResizeObserver;
+  /** Wheel gesture state: one tab per notch, or per stretch of a touchpad swipe. */
+  private swipe = { acc: 0, steps: 0, at: 0, last: 0 };
   private statusBarObserved = false;
   private themeObserver!: MutationObserver;
   private dragCounter = 0;
@@ -82,6 +115,9 @@ export class HerdrTerminalView extends ItemView {
     container.addClass('herdr-view-container');
 
     this.tabBarEl = container.createDiv({ cls: 'herdr-tab-bar' });
+    this.tabBarEl.addEventListener('wheel', (e) => this.wheelTabs(e), { passive: false });
+    this.tabBarObserver = new ResizeObserver(() => this.fitTabs());
+    this.tabBarObserver.observe(this.tabBarEl);
     this.terminalContainerEl = container.createDiv({ cls: 'herdr-terminal-container' });
 
     // The terminal scrolls its own history: keep Obsidian from scrolling the view as well.
@@ -177,6 +213,7 @@ export class HerdrTerminalView extends ItemView {
       this.terminalContainerEl.removeEventListener('dragleave', this.onDragLeave);
       this.terminalContainerEl.removeEventListener('drop', this.onDrop);
     }
+    this.tabBarObserver?.disconnect();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.statusBarObserved = false;
@@ -211,6 +248,9 @@ export class HerdrTerminalView extends ItemView {
     if (effectiveBg !== this.currentDetectedBg) {
       this.currentDetectedBg = effectiveBg;
       this.contentEl.style.setProperty('--herdr-tab-bg', effectiveBg);
+      // A program painting its own background takes the active tab with it: its text follows.
+      if (detected && /^#[0-9a-f]{6}$/i.test(detected)) this.contentEl.style.setProperty('--herdr-tab-ink', inkOn(detected));
+      else this.contentEl.style.removeProperty('--herdr-tab-ink');
       if (this.terminal.options.theme?.background !== effectiveBg) {
         this.terminal.options.theme = {
           ...baseTheme,
@@ -625,14 +665,6 @@ export class HerdrTerminalView extends ItemView {
     if (convs.length > 0) {
       const listEl = this.tabBarEl.createDiv({ cls: 'herdr-tab-list' });
 
-      // Enable horizontal scroll on mouse wheel over tab list
-      listEl.addEventListener('wheel', (e) => {
-        if (e.deltaY !== 0 && listEl.scrollWidth > listEl.clientWidth) {
-          e.preventDefault();
-          listEl.scrollLeft += e.deltaY;
-        }
-      }, { passive: false });
-
       for (let idx = 0; idx < convs.length; idx++) {
       const c = convs[idx];
       const isActive = c.tab_id === this.currentTabId;
@@ -821,9 +853,6 @@ export class HerdrTerminalView extends ItemView {
         this.plugin.promptRename(c);
       });
 
-      if (isActive) {
-        tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
     }
   }
 
@@ -851,7 +880,7 @@ export class HerdrTerminalView extends ItemView {
       for (const kind of agents) {
         menu.addItem((item) => {
           item.setTitle(kind)
-            .setIcon('bot')
+            .setIcon(agentIcon(kind) ?? 'bot')
             .onClick(() => {
               void this.plugin.startAgentConversation(kind);
             });
@@ -864,6 +893,48 @@ export class HerdrTerminalView extends ItemView {
         menu.showAtMouseEvent(e);
       }
     });
+    this.fitTabs();
+  }
+
+  /**
+   * Squeezes the tabs when each would get under 100px (close buttons go, inactive tabs show only their
+   * icon, which still carries the status), then brings the active tab into view. Judged from the bar's
+   * width and the tab count, not the tabs' own widths, which squeezing changes.
+   */
+  private fitTabs() {
+    const listEl = this.tabBarEl?.querySelector<HTMLElement>('.herdr-tab-list');
+    if (!listEl) return;
+    const actions = this.tabBarEl.querySelector<HTMLElement>('.herdr-tab-actions');
+    const room = this.tabBarEl.clientWidth - (actions?.offsetWidth ?? 0);
+    const count = listEl.childElementCount;
+    this.tabBarEl.toggleClass('is-compact', room > 0 && count > 0 && room / count < 100);
+    listEl.querySelector<HTMLElement>('.herdr-tab-item.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  /**
+   * The wheel over the tab bar switches tabs, as in herdr-app: one per notch. A touchpad or smooth-scrolling
+   * mouse sends many small events per gesture: the first 20px switch one tab, then one per further 60px,
+   * at most one every 100ms so each shows. A pause or a turn starts a new gesture.
+   */
+  private wheelTabs(e: WheelEvent) {
+    const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (delta === 0) return;
+    e.preventDefault();
+    const step = Math.sign(delta);
+    if (e.deltaMode === WheelEvent.DOM_DELTA_PIXEL) {
+      const s = this.swipe, now = Date.now();
+      if (now - s.at > 250 || delta * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
+      s.at = now;
+      s.acc += delta;
+      const need = s.steps ? 60 : 20;
+      if (Math.abs(s.acc) < need || now - s.last < 100) return;
+      s.acc -= Math.sign(s.acc) * need;
+      s.steps++;
+      s.last = now;
+    }
+    const convs = this.plugin.getConversations();
+    const target = convs[convs.findIndex((c) => c.tab_id === this.currentTabId) + step];
+    if (target) this.switchToTab(target);
   }
 
   private markActiveTabSeen() {

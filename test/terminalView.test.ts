@@ -406,6 +406,41 @@ describe('renderTabs', () => {
     expect(plugin.startAgentConversation).toHaveBeenCalledWith('claude');
   });
 
+  it('shows each agent with its logo in the plus menu, and a generic icon for an agent without one', () => {
+    Menu.last = null;
+    plugin.getInstalledAgents = () => ['claude', 'mystery'];
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    view.tabBarEl = createMockEl();
+    view.renderTabs();
+    (view.tabBarEl.querySelector('.herdr-tab-actions .herdr-action-btn') as HTMLElement).click();
+    expect(Menu.last?.items.slice(2).map((i) => i.icon)).toEqual(['herdr-agent-claude', 'bot']);
+  });
+
+  it('switches one tab per wheel notch, and one per stretch of a touchpad swipe', () => {
+    const convs = ['t1', 't2', 't3'].map((id) => ({ tab_id: id, pane_id: id, label: id, status: 'idle' }));
+    plugin.getConversations = () => convs;
+    view.currentTabId = 't1';
+    view.switchToTab = vi.fn((c: any) => { view.currentTabId = c.tab_id; });
+    const wheel = (deltaY: number, deltaMode = 0) => {
+      const e = new WheelEvent('wheel', { deltaY, deltaMode, cancelable: true });
+      view.wheelTabs(e);
+      return e.defaultPrevented;
+    };
+
+    expect(wheel(3, WheelEvent.DOM_DELTA_LINE)).toBe(true);
+    expect(view.currentTabId).toBe('t2');
+    wheel(-3, WheelEvent.DOM_DELTA_LINE);
+    expect(view.currentTabId).toBe('t1');
+    wheel(-3, WheelEvent.DOM_DELTA_LINE); // nothing before the first tab
+    expect(view.currentTabId).toBe('t1');
+
+    wheel(10);
+    expect(view.currentTabId).toBe('t1');
+    wheel(15); // 25px: past the first step
+    expect(view.currentTabId).toBe('t2');
+    expect(view.switchToTab).toHaveBeenCalledTimes(3);
+  });
+
   it('adds Move left and Move right items to tab context menu when applicable', () => {
     Menu.last = null;
     plugin.getConversations = () => [

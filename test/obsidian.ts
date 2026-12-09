@@ -128,3 +128,4 @@ export class Menu {
 export const setIcon = () => {};
 export type App = any;
 export type WorkspaceLeaf = any;
+export const addIcon = () => {};

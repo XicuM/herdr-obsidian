@@ -433,7 +433,7 @@
 /* Active tab: raised with matching background and outline, connects seamlessly below */
 .herdr-tab-item.is-active {
   background-color: var(--herdr-tab-bg, var(--background-primary));
-  color: var(--tab-text-color-active, var(--text-normal));
+  color: var(--herdr-tab-ink, var(--tab-text-color-active, var(--text-normal)));
   box-shadow: 0 -1px 0 0 var(--tab-outline-color, var(--divider-color, var(--background-modifier-border))),
               -1px 0 0 0 var(--tab-outline-color, var(--divider-color, var(--background-modifier-border))),
               1px 0 0 0 var(--tab-outline-color, var(--divider-color, var(--background-modifier-border)));
@@ -566,7 +566,7 @@
 }
 
 .herdr-tab-item.is-active .herdr-tab-icon {
-  color: var(--tab-text-color-active, var(--text-normal));
+  color: var(--herdr-tab-ink, var(--tab-text-color-active, var(--text-normal)));
 }
 
 .herdr-tab-icon svg {
@@ -674,7 +674,21 @@
 .herdr-tab-item.is-active .herdr-tab-close {
   opacity: 0.7;
   pointer-events: auto;
-  color: var(--tab-text-color-focused-active, var(--text-normal));
+  color: var(--herdr-tab-ink, var(--tab-text-color-focused-active, var(--text-normal)));
+}
+
+/* Little room per tab: no close buttons (middle-click and the menu still close), inactive tabs show only their icon and status */
+.herdr-tab-bar.is-compact .herdr-tab-item {
+  min-width: 0;
+}
+
+.herdr-tab-bar.is-compact .herdr-tab-inner {
+  padding: 0 5px;
+}
+
+.herdr-tab-bar.is-compact .herdr-tab-close,
+.herdr-tab-bar.is-compact .herdr-tab-item:not(.is-active) .herdr-tab-label {
+  display: none;
 }
 
 @media (hover: hover) {
