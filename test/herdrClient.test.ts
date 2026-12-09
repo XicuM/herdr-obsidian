@@ -115,6 +115,20 @@ describe('conversationsOf', () => {
       { id: 't5', label: 'custom', status: 'idle', turn: undefined, seen: undefined }
     ]);
   });
+
+  it('drops status glyphs from titles, and titles that only say where the shell is or repeat the agent', () => {
+    const label = (title: string, app?: string) => conversationsOf([
+      { address: 't', labels: { 'obsidian.tab': 'shell' }, title, ...(app ? { status: { app, state: 'idle' } } : {}) }
+    ])[0].label;
+    expect(label('⠋ Fix auth bug', 'claude')).toBe('Fix auth bug');
+    expect(label('✳ Refactor parser', 'claude')).toBe('Refactor parser');
+    expect(label('[ ! ] Needs input', 'pi')).toBe('Needs input');
+    expect(label('"quoted" task', 'claude')).toBe('"quoted" task');
+    expect(label('⠋ ~/vault/notes')).toBe('shell');
+    expect(label('/home/u/vault')).toBe('shell');
+    expect(label('u@host: ~/vault')).toBe('shell');
+    expect(label('⠋ Codex', 'codex')).toBe('codex');
+  });
 });
 
 describe('HerdrClient', () => {

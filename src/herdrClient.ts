@@ -73,11 +73,21 @@ export function statusOf(t: HcTerminal): AgentStatus {
   return state === 'error' ? 'blocked' : (state as AgentStatus);
 }
 
-/** Strips agent-added title prefixes/suffixes and ignores generic placeholder titles. */
-export function cleanTitle(raw?: string, cwd?: string): string {
-  const title = (raw ?? '').trim().replace(/^OC \| /, '').replace(/ - grok$/, '');
+/**
+ * A terminal's title worth naming its tab by, as herdr-app's tabs pick it: without a leading status glyph
+ * (spinner, ✳, `[ ! ]`) or agent prefix/suffix, and empty when it only says where the shell is (a path,
+ * `user@host`), repeats the folder or agent, or is a generic placeholder.
+ */
+export function cleanTitle(raw?: string, cwd?: string, agent?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  // Keeps a leading bracket or quote, which belongs to the title.
+  const title = trimmed.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}"']+/u, '').replace(/^\[ [!.] \] /, '')
+    .replace(/^OC \| /, '').replace(/ - grok$/, '').trim();
+  // The glyph strip above would eat a path's leading ~ or /: test the title with only its status glyph gone.
+  const path = /^[~/]|^[A-Za-z]:\\/.test(trimmed.replace(/^[^\p{L}\p{N}~/]+/u, ''));
   const folder = cwd ? cwd.replace(/\/+$/, '').split('/').pop() ?? '' : '';
-  if (!title || title === 'Claude Code' || (folder && title === folder)) return '';
+  if (!title || path || title.includes('@') || title === 'Claude Code' || title === folder
+    || (agent && title.toLowerCase() === agent.toLowerCase())) return '';
   return title;
 }
 
@@ -91,7 +101,7 @@ export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
       const agent = app.split('-')[0] || null;
       const rawName = t.labels?.[NAME_LABEL];
       const customLabel = rawName && rawName !== 'shell' && rawName !== agent ? rawName : '';
-      const label = customLabel || cleanTitle(t.title, t.cwd) || agent || 'shell';
+      const label = customLabel || cleanTitle(t.title, t.cwd, agent) || agent || 'shell';
       const seenRaw = t.labels?.['herdr.seen'];
       const seen = seenRaw !== undefined ? Number(seenRaw) : NaN;
       return {
