@@ -345,8 +345,14 @@ export class HerdrTerminalView extends ItemView {
       allowProposedApi: true,
       linkHandler: {
         allowNonHttpProtocols: true,
-        activate: (e: MouseEvent, text: string) => {
-          this.openTerminalLink(text, (e.ctrlKey || e.metaKey) ? 'tab' : false);
+        activate: (e: MouseEvent, text: string, range) => {
+          // An OSC 8 link's URI drops the `:line` its visible text shows (`path.md:101`): read it off the screen.
+          const buffer = this.terminal?.buffer.active;
+          let shown = '';
+          for (let y = range.start.y; buffer && y <= range.end.y; y++) {
+            shown += buffer.getLine(y - 1)?.translateToString(true, y === range.start.y ? range.start.x - 1 : 0, y === range.end.y ? range.end.x : undefined) ?? '';
+          }
+          this.openTerminalLink(text, (e.ctrlKey || e.metaKey) ? 'tab' : false, shown);
         }
       }
     });
@@ -596,7 +602,7 @@ export class HerdrTerminalView extends ItemView {
     }
   }
 
-  private openTerminalLink(raw: string, newLeaf: boolean | 'tab') {
+  private openTerminalLink(raw: string, newLeaf: boolean | 'tab', shown = '') {
     let target = raw.trim();
     if (target.startsWith('file://')) {
       try {
@@ -604,6 +610,7 @@ export class HerdrTerminalView extends ItemView {
       } catch {
         target = target.replace(/^file:\/\//, '');
       }
+      target += shown.trim().match(/:\d+(?=(?::\d+)?$)/)?.[0] ?? '';
       const vaultPath = this.plugin.getVaultFolderPath();
       if (vaultPath && target.startsWith(vaultPath)) {
         target = target.slice(vaultPath.length).replace(/^[/\\]+/, '');

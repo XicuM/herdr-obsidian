@@ -42,6 +42,11 @@ describe('openTerminalLink', () => {
     expect(open()).toHaveBeenCalledWith('My Note.md', '', 'tab', undefined);
   });
 
+  it('takes the line from the shown text of a file:// link', () => {
+    view.openTerminalLink('file:///home/u/vault/a/b.md', false, 'a/b.md:101');
+    expect(open()).toHaveBeenCalledWith('a/b.md', '', false, { eState: { line: 100 } });
+  });
+
   it('sends http(s) links to the browser', () => {
     const winOpen = vi.spyOn(window, 'open').mockImplementation(() => null);
     view.openTerminalLink('https://example.com/a', false);
