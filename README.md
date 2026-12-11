@@ -30,7 +30,7 @@ Notes and agents, side by side — the herdr terminal sits in Obsidian's right s
 ## Requirements
 
 - Desktop [Obsidian](https://obsidian.md) 1.13.0+.
-- [herdr-core](https://herdr.dev) on the same machine, which comes with the Herdr desktop app. The app's window doesn't need to be open.
+- [herdr-core](https://herdr.dev) on the same machine. It comes with the Herdr desktop app: download and install the app from herdr.dev (no account or payment), then check that `herdr-core --version` works in a terminal. The app's window doesn't need to be open.
 - For your phone, use [herdr-mobile](https://github.com/XicuM/herdr-mobile) or Herdr's own phone app. Obsidian mobile plugins can't reach herdr-core, so this plugin is desktop-only.
 
 ### Network use
@@ -98,7 +98,7 @@ On first start, an **Agent skill** tab in the terminal view asks to write `.agen
 
 ## Installation
 
-The plugin is not in the community directory yet. Build it and copy the three runtime files into your vault:
+The plugin is not in the community directory yet. Either download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/XicuM/herdr-obsidian/releases/latest) into `<vault>/.obsidian/plugins/herdr/`, or build it and copy the three runtime files yourself (needs Node.js 22):
 
 ```bash
 npm install
