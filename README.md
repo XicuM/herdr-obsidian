@@ -98,7 +98,7 @@ On first start, an **Agent skill** tab in the terminal view asks to write `.agen
 
 ## Installation
 
-The plugin is not in the community directory yet. Either download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/XicuM/herdr-obsidian/releases/latest) into `<vault>/.obsidian/plugins/herdr/`, or build it and copy the three runtime files yourself (needs Node.js 22):
+The plugin is not in the community directory yet. Either download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/XicuM/obsidian-herdr/releases/latest) into `<vault>/.obsidian/plugins/herdr/`, or build it and copy the three runtime files yourself (needs Node.js 22):
 
 ```bash
 npm install
